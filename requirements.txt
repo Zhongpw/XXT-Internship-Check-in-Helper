@@ -3,7 +3,10 @@ requests
 filetype
 
 # GUI 依赖（仅 GUI 构建目标需要）
-PyQt5
+# 锁定经过实测的稳定组合：PyQt5 5.15.12 + PyQt5-sip 12.20.x 在部分 Windows 环境启动即崩溃
+PyQt5==5.15.10
+PyQt5-sip==12.13.0
+PyQt5-Qt5==5.15.2
 
 # 构建依赖（仅打包时需要，最终用户不需要）
 pyinstaller

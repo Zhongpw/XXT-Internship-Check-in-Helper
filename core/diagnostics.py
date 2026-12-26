@@ -142,9 +142,11 @@ def check_today_record(session: requests.Session) -> CheckResult:
         return CheckResult("today_record", True,
                            f"clockinId={rec.get('id', 'N/A')}, recruitId={rec.get('recruitId', 'N/A')}",
                            data=dict(rec))
-    if data.get("result") == 0:
-        return CheckResult("today_record", False, "接口正常，今日无打卡记录")
-    return CheckResult("today_record", False, data.get("errorMsg", "未知错误"))
+    err_msg = str(data.get("errorMsg") or "").strip()
+    if data.get("result") == 0 or err_msg in ("未签到", "今日未签到"):
+        # 接口在“今日尚未打卡”时返回 errorMsg=未签到，这是正常待打卡状态，不是故障
+        return CheckResult("today_record", True, "接口正常，今日暂未打卡")
+    return CheckResult("today_record", False, err_msg or "未知错误")
 
 
 def check_user_org(session: requests.Session) -> CheckResult:

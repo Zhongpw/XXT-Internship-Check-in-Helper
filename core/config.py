@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 from core.paths import CONFIG_PATH
@@ -55,6 +56,9 @@ def save_config(config: dict[str, Any]) -> tuple[bool, str]:
         ok, err = ensure_dirs()
         if not ok:
             return False, err
+        parent = os.path.dirname(CONFIG_PATH)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(config, f, ensure_ascii=False, indent=2)
         return True, ""

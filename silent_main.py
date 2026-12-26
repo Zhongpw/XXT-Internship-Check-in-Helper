@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core.paths import BASE_DIR, check_writable, ensure_dirs
 from core.config import load_config, validate_config
 from core.auth import login
-from core.clockin import clockin_main, today_clockin_status
+from core.clockin import clockin_main
 from core.logging import log_message
 
 LAST_ERROR_PATH = os.path.join(BASE_DIR, "logs", "last_error.txt")
@@ -95,43 +95,31 @@ def main():
 
     log_message("登录成功")
 
-    # 4. 幂等检查（D4）—— 先拉计划列表才能查今日状态
-    from core.clockin import fetch_plans, resolve_target_plan
-    plans = fetch_plans(session, on_log=log_message)
-    if plans is None:
-        msg = "登录失效（获取计划时被重定向）"
-        log_message(msg, "ERROR")
-        _write_last_error(msg)
-        _notify_failure(msg)
-        return 3
-
-    plan = resolve_target_plan(plans, config.get("planId", ""), on_log=log_message)
-    if plan is None:
-        msg = "无法确定目标计划，请在配置中指定 planId"
-        log_message(msg, "ERROR")
-        _write_last_error(msg)
-        _notify_failure(msg)
-        return 3
-
-    # 5. 今日是否已打卡
-    existing = today_clockin_status(session, plan.plan_id, on_log=log_message)
-    if existing is not None:
-        # TODO: 待抓真实响应后完善 type=0/1 区分。当前保守处理：不跳过。
-        log_message(f"今日已有打卡记录，仍继续提交（幂等逻辑待完善）")
-
-    # 6. 随机抖动（D5）—— 避免整点整秒的机器特征
+    # 4. 幂等检查、今日状态查询与目标计划解析统一在 clockin_main 内完成，避免重复请求
+    # 5. 随机抖动（D5）—— 避免整点整秒的机器特征
+    #    注：若用户今日已打该班次，clockin_main 会在提交前直接返回 already_done，不产生提交请求
     jitter = random.randint(0, 180)
     if jitter > 0:
         log_message(f"随机延迟 {jitter} 秒")
         import time
         time.sleep(jitter)
 
-    # 7. 执行打卡
+    # 6. 执行打卡（内部含幂等检查，已打卡则安全跳过提交）
     result = clockin_main(session, clockin_type, config, on_log=log_message)
 
-    if result.success:
+    if result.already_done:
+        log_message(f"今日已打卡，无需重复提交：{result.message}")
+        return 0
+    elif result.success:
         log_message(f"打卡成功（{result.api_version}）: {result.message}")
         return 0
+    elif result.unconfirmed:
+        # 请求已发出但无法确认成败：同样通知用户，但措辞区分于"确认失败"
+        msg = f"{result.message}。服务器返回的内容已写入日志"
+        log_message(msg, "ERROR")
+        _write_last_error(msg)
+        _notify_failure(msg)
+        return 1
     else:
         msg = f"打卡失败：{result.message}"
         log_message(msg, "ERROR")

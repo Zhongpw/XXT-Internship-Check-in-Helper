@@ -36,6 +36,9 @@ class ClockinResult:
     message: str
     detail: str = ""        # 原始响应文本，供日志排查
     api_version: str = ""   # "new" / "old1" / "old2"，标识走的是哪段链路
+    unconfirmed: bool = False   # True = 请求已发出但无法确认成败：不回退、需人工核对
+    already_done: bool = False  # True = 今日该班次已打卡，本地幂等跳过（未发出提交请求）
+    no_fallback: bool = False   # True = HTTP 层面明确拒绝（如 400），不回退到旧版链路
 
 
 @dataclass
@@ -50,6 +53,7 @@ class ClockinPlan:
     start_time: str
     end_time: str
     recruit_names: str
+    uid: str = ""            # 学生的超星用户 ID（uid），经只读核对即提交 URL 所需的 cxid
 
 
 # --------------------------------------------------------------------------- #
@@ -61,6 +65,88 @@ LogFn = Optional[Callable[[str], None]]
 def _log(fn: LogFn, msg: str) -> None:
     if fn:
         fn(msg)
+
+
+# --------------------------------------------------------------------------- #
+# 提交结果判定
+# --------------------------------------------------------------------------- #
+# 三种判定：
+#   success      服务器明确表示打卡成功
+#   failed       服务器明确表示打卡失败（或请求被拒绝）→ 允许回退到下一条链路
+#   unconfirmed  请求已发出，但返回内容无法识别 → 不报成功，也不回退
+#                （回退可能造成重复提交），改为提示人工核对
+#
+# 判定依据：同一服务（sx.chaoxing.com/internship）下的各只读接口均以
+# result == 0 表示成功、失败时带 errorMsg。提交接口的返回格式尚未用真实响应验证，
+# 如与实际不符，只需修改 judge_submit_response() 这一处。
+SUBMIT_SUCCESS = "success"
+SUBMIT_FAILED = "failed"
+SUBMIT_UNCONFIRMED = "unconfirmed"
+
+
+def judge_submit_response(resp: requests.Response) -> tuple[str, str]:
+    """
+    判定一次提交请求的响应。
+    返回 (判定, 说明)。本函数不抛异常。
+    """
+    status = resp.status_code
+    if status < 200 or status >= 300:
+        # 非 2xx 也要尝试读取服务端 JSON 中的具体错误原因（如 "无权限"），不能直接丢弃
+        reason = ""
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                reason = str(
+                    body.get("errorMsg") or body.get("message") or body.get("error") or ""
+                ).strip()
+        except ValueError:
+            pass
+        return SUBMIT_FAILED, (f"HTTP {status}：{reason}" if reason else f"HTTP {status}")
+
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or "result" not in data:
+        return SUBMIT_UNCONFIRMED, "返回内容不是带 result 字段的 JSON"
+
+    error_msg = str(data.get("errorMsg") or "").strip()
+    if str(data.get("result")) == "0":
+        if error_msg:
+            return SUBMIT_UNCONFIRMED, f"result=0 但带有错误信息：{error_msg}"
+        return SUBMIT_SUCCESS, ""
+    if error_msg:
+        return SUBMIT_FAILED, error_msg
+    return SUBMIT_UNCONFIRMED, f"result={data.get('result')!r} 且没有错误信息"
+
+
+def _judge_submit_result(
+    resp: requests.Response,
+    tag: str,              # 日志前缀："新版" / "旧版1" / "旧版2"
+    api_version: str,      # 结果标识："new" / "old1" / "old2"
+    label: str,            # "上班打卡" 等
+    on_log: LogFn = None,
+) -> ClockinResult:
+    """把提交响应转换成 ClockinResult，并把原始返回写入日志。"""
+    raw = resp.text or ""
+    _log(on_log, f"[{tag}] 提交返回（HTTP {resp.status_code}）：{raw[:2000]}")
+
+    verdict, reason = judge_submit_response(resp)
+    if verdict == SUBMIT_SUCCESS:
+        return ClockinResult(True, f"[{tag}]{label}成功", detail=raw, api_version=api_version)
+    if verdict == SUBMIT_FAILED:
+        # HTTP 非 2xx（如 400 无权限）属于接口层面明确拒绝，不向旧版页面盲目回退；
+        # HTTP 2xx 内的业务失败（如 result=1 未命中新版任务）保留原有回退链设计。
+        no_fb = resp.status_code < 200 or resp.status_code >= 300
+        return ClockinResult(
+            False, f"[{tag}]{label}失败：{reason}",
+            detail=raw, api_version=api_version, no_fallback=no_fb,
+        )
+    return ClockinResult(
+        False,
+        f"[{tag}]已提交{label}，但无法确认结果（{reason}），请手动核对",
+        detail=raw, api_version=api_version, unconfirmed=True,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -101,6 +187,7 @@ def fetch_plans(session: requests.Session, on_log: LogFn = None) -> list[Clockin
             start_time=d.get("planStartTime", ""),
             end_time=d.get("planEndTime", ""),
             recruit_names=d.get("recruitNames", ""),
+            uid=str(d.get("uid", "") or ""),
         ))
     return plans
 
@@ -144,15 +231,45 @@ def resolve_target_plan(
 # --------------------------------------------------------------------------- #
 # 幂等检查（D4）：今日是否已打卡
 # --------------------------------------------------------------------------- #
+@dataclass
+class TodayClockinStatus:
+    """今日打卡状态的结构化结果（区分“今日未打卡”与“查询失败”）。"""
+    ok: bool                        # True = 查询成功（含正常“今日未打卡”）；False = 查询失败
+    record: dict | None = None      # 有打卡记录时的 data dict；未打卡时为 None
+    signed_type0: bool = False      # 上班是否已有打卡记录
+    signed_type1: bool = False      # 下班是否已有打卡记录
+    sclockin_time: str = ""
+    eclockin_time: str = ""
+    error_msg: str = ""
+
+
+def _is_clocked_done(status_val, time_val) -> bool:
+    """有打卡时间或状态非 0 即视为该班次已打卡（兼容正常/异常等已产生记录的状态值）。"""
+    t = str(time_val or "").strip()
+    if t and t.lower() != "none":
+        return True
+    try:
+        return int(status_val) != 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _first_non_empty(*values):
+    for v in values:
+        if v is not None and str(v).strip() != "":
+            return v
+    return ""
+
+
 def today_clockin_status(
     session: requests.Session,
     plan_id: str,
     on_log: LogFn = None,
-) -> dict | None:
+) -> TodayClockinStatus:
     """
-    查询今日打卡记录。
-    返回响应中的 data 字段（dict），或 None（查询失败 / 无记录）。
-    具体字段结构需在实现后抓真实响应确认。
+    查询今日打卡状态。
+    关键修复：服务端在“今天还没打卡”时会返回 errorMsg="未签到"（非 0 result），
+    这是正常待打卡状态（ok=True, record=None），而不是查询失败。
     """
     today = time.strftime("%Y-%m-%d")
     url = f"https://sx.chaoxing.com/internship/clockin-user/get/stu/{plan_id}/date?date={today}"
@@ -160,18 +277,57 @@ def today_clockin_status(
         resp = request_with_retry(session.get, url)
     except requests.exceptions.RequestException as e:
         _log(on_log, f"[幂等] 请求失败：{e}")
-        return None
+        return TodayClockinStatus(False, error_msg=f"请求失败：{e}")
 
     if _is_redirected(resp, url):
         _log(on_log, "[幂等] 被重定向，登录已失效")
-        return None
+        return TodayClockinStatus(False, error_msg="登录失效")
 
-    data = resp.json()
-    if data.get("result") != 0:
-        _log(on_log, f"[幂等] 接口返回错误：{data.get('errorMsg', '未知')}")
-        return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return TodayClockinStatus(False, error_msg="今日状态响应不是有效 JSON")
+    if not isinstance(data, dict):
+        return TodayClockinStatus(False, error_msg="今日状态响应格式异常")
 
-    return data.get("data")  # 可能为 None（今日无记录）
+    err_msg = str(data.get("errorMsg") or "").strip()
+    if data.get("result") == 0:
+        rec = data.get("data")
+        if not isinstance(rec, dict) or not rec:
+            _log(on_log, "[幂等] 今日尚未打卡（无记录）")
+            return TodayClockinStatus(ok=True, record=None)
+        st = TodayClockinStatus(
+            ok=True,
+            record=rec,
+            signed_type0=_is_clocked_done(rec.get("sclockinStatus"), rec.get("sclockinTime")),
+            signed_type1=_is_clocked_done(rec.get("eclockinStatus"), rec.get("eclockinTime")),
+            sclockin_time=str(rec.get("sclockinTime") or "").strip(),
+            eclockin_time=str(rec.get("eclockinTime") or "").strip(),
+        )
+        _log(
+            on_log,
+            f"[幂等] 今日状态查询成功：上班={'已打(' + st.sclockin_time + ')' if st.signed_type0 else '未打'}，"
+            f"下班={'已打(' + st.eclockin_time + ')' if st.signed_type1 else '未打'}",
+        )
+        return st
+
+    if err_msg in ("未签到", "今日未签到") or ("未签到" in err_msg and len(err_msg) <= 8):
+        _log(on_log, "[幂等] 今日尚未打卡（接口正常返回：未签到）")
+        return TodayClockinStatus(ok=True, record=None)
+
+    _log(on_log, f"[幂等] 接口返回错误：{err_msg or '未知'}")
+    return TodayClockinStatus(False, error_msg=err_msg or f"未知错误(result={data.get('result')})")
+
+
+def _already_signed_result(clockin_type: str, st: TodayClockinStatus) -> ClockinResult | None:
+    """若请求班次今日已有打卡时间，返回幂等跳过结果（不发出任何 POST）。"""
+    if clockin_type == "0" and st.signed_type0:
+        t = st.sclockin_time or "（接口未返回具体时间）"
+        return ClockinResult(True, f"今日上班已打卡，打卡时间：{t}", api_version="new", already_done=True)
+    if clockin_type == "1" and st.signed_type1:
+        t = st.eclockin_time or "（接口未返回具体时间）"
+        return ClockinResult(True, f"今日下班已打卡，打卡时间：{t}", api_version="new", already_done=True)
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -183,8 +339,12 @@ def _new_clockin(
     clockin_type: str,          # "0"=上班, "1"=下班
     config: dict,
     on_log: LogFn = None,
+    today_status: TodayClockinStatus | None = None,
 ) -> ClockinResult:
-    """新版打卡链路。clockin_type 由调用方指定，不再 input()。"""
+    """
+    新版打卡链路。clockin_type 由调用方指定，不再 input()。
+    今日未打卡（接口返回“未签到”）时不再提前退出，而是从配置/计划详情接口补齐 cxid 等参数。
+    """
 
     _log(on_log, f"[新版] 获取计划详情 planId={plan.plan_id}")
 
@@ -200,17 +360,24 @@ def _new_clockin(
     if _is_redirected(resp, detail_url):
         return ClockinResult(False, "[新版] 登录失效", api_version="new")
 
-    res = resp.json()
-    if res.get("result") != 0 or res.get("data") is None:
+    try:
+        res = resp.json()
+    except ValueError:
+        return ClockinResult(False, "[新版] 计划详情返回非 JSON", api_version="new")
+    detail_data = res.get("data")
+    if res.get("result") != 0 or not isinstance(detail_data, dict):
         return ClockinResult(False, f"[新版] {res.get('errorMsg', '未知错误')}", api_version="new")
 
-    periods = res["data"].get("userPeriods") or []
-    if periods:
-        recruit_vo = periods[0].get("planUserRecruit", {}).get("recruitVo", {})
-        work_start = recruit_vo.get("workStart", "")
-        work_end = recruit_vo.get("workEnd", "")
-    else:
-        work_start = work_end = ""
+    periods = detail_data.get("userPeriods") or []
+    period0 = periods[0] if periods and isinstance(periods[0], dict) else {}
+    pur = period0.get("planUserRecruit") if isinstance(period0.get("planUserRecruit"), dict) else {}
+    recruit_vo = {}
+    if pur:
+        rv = pur.get("recruitVo")
+        if isinstance(rv, dict):
+            recruit_vo = rv
+    work_start = recruit_vo.get("workStart", "") or ""
+    work_end = recruit_vo.get("workEnd", "") or ""
 
     cfg_url = f"https://sx.chaoxing.com/internship/dgsxpc/{plan.plan_id}"
     try:
@@ -221,35 +388,42 @@ def _new_clockin(
     if _is_redirected(resp, cfg_url):
         return ClockinResult(False, "[新版] 登录失效", api_version="new")
 
-    res = resp.json()
-    if res.get("result") != 0 or res.get("data") is None:
-        return ClockinResult(False, f"[新版] {res.get('errorMsg', '未知错误')}", api_version="new")
-
-    is_ontimesign = res["data"].get("isontimesign")
-    allow_offset = res["data"].get("offset") or 2000
-
-    date_url = (
-        f"https://sx.chaoxing.com/internship/clockin-user/get/stu/{plan.plan_id}/date"
-        f"?date={time.strftime('%Y-%m-%d')}"
-    )
     try:
-        resp = request_with_retry(session.get, date_url)
-    except requests.exceptions.RequestException as e:
-        return ClockinResult(False, f"[新版] 获取今日记录失败：{e}", api_version="new")
-
-    if _is_redirected(resp, date_url):
-        return ClockinResult(False, "[新版] 登录失效", api_version="new")
-
-    res = resp.json()
-    if res.get("result") != 0 or res.get("data") is None:
+        res = resp.json()
+    except ValueError:
+        return ClockinResult(False, "[新版] 打卡配置返回非 JSON", api_version="new")
+    cfg_data = res.get("data")
+    if res.get("result") != 0 or not isinstance(cfg_data, dict):
         return ClockinResult(False, f"[新版] {res.get('errorMsg', '未知错误')}", api_version="new")
 
-    rec = res["data"]
-    cxid = rec.get("cxid", "")
-    clockin_id = rec.get("id", "")
-    recruit_id = rec.get("recruitId", "")
-    pcid = rec.get("pcid", "")
-    pcmajorid = rec.get("pcmajorid", "")
+    is_ontimesign = cfg_data.get("isontimesign")
+    allow_offset = cfg_data.get("offset") or 2000
+
+    # 复用外部传入的今日状态，避免重复请求 /date 接口
+    st = today_status if today_status is not None else today_clockin_status(session, plan.plan_id, on_log)
+    if not st.ok:
+        return ClockinResult(False, f"[新版] 获取今日状态失败：{st.error_msg}，未提交打卡", api_version="new")
+    already = _already_signed_result(clockin_type, st)
+    if already is not None:
+        _log(on_log, f"[幂等] {already.message}")
+        return already
+
+    rec = st.record if isinstance(st.record, dict) else {}
+    # 只读实测确认：cxid 即学生超星 uid（与 plan.uid / detail_data.uid 完全一致，未打卡时也能获取）；
+    # pcid 对应 dgsxpc 配置的 id；recruitId 在详情接口的 recruitId / planUserRecruit.recruitId / recruitVo.id 中。
+    cxid = _first_non_empty(rec.get("cxid"), plan.uid, detail_data.get("uid"))
+    clockin_id = _first_non_empty(rec.get("id"))  # 每日打卡记录 id；未打卡无记录时为空，由服务端新建
+    recruit_id = _first_non_empty(
+        rec.get("recruitId"), detail_data.get("recruitId"), pur.get("recruitId"), recruit_vo.get("recruitId"), recruit_vo.get("id")
+    )
+    pcid = _first_non_empty(rec.get("pcid"), cfg_data.get("pcid"), cfg_data.get("id"), recruit_vo.get("pcid"), period0.get("pcid"))
+    pcmajorid = _first_non_empty(rec.get("pcmajorid"), cfg_data.get("pcmajorid"), recruit_vo.get("pcmajorid"))
+
+    if not cxid:
+        return ClockinResult(
+            False, "[新版] 今日未打卡且未能从配置/详情接口获取 cxid，已停止提交（未发出打卡请求）",
+            api_version="new", no_fallback=True,
+        )
 
     if is_ontimesign:
         add_url = f"https://sx.chaoxing.com/internship/clockin-user/stu/addclockin/{cxid}"
@@ -280,17 +454,29 @@ def _new_clockin(
         "statusName": status_name,
         "shouldSignAddress": "",
     }
+    # requests 表单编码会丢弃值为 None 的键，统一转为空字符串避免参数缺失
+    payload = {k: ("" if v is None else v) for k, v in payload.items()}
 
+    _log(
+        on_log,
+        f"[新版] 参数组装（未打卡分支={'今日已有部分记录' if rec else '今日无记录'}）："
+        f"type={clockin_type}, cxid={cxid}, id={clockin_id or '(空)'}, pcmajorid={pcmajorid!r}, "
+        f"recruitId={recruit_id}, pcid={pcid}",
+    )
     _log(on_log, f"[新版] 提交{status_name}打卡")
     try:
         resp = request_with_retry(session.post, add_url, data=payload)
     except requests.exceptions.RequestException as e:
-        return ClockinResult(False, f"[新版] 提交失败：{e}", api_version="new")
+        # POST 已发出但网络异常属于结果未知，绝不回退到旧链路重复提交
+        return ClockinResult(
+            False, f"[新版] 提交请求网络异常，无法确认结果（{e}），请手动核对后再操作",
+            api_version="new", unconfirmed=True,
+        )
 
     if _is_redirected(resp, add_url):
         return ClockinResult(False, "[新版] 登录失效", api_version="new")
 
-    return ClockinResult(True, f"[新版]{status_name}打卡成功", detail=resp.text, api_version="new")
+    return _judge_submit_result(resp, "新版", "new", f"{status_name}打卡", on_log)
 
 
 # --------------------------------------------------------------------------- #
@@ -362,9 +548,9 @@ def _old_clockin1(
             data=payload,
         )
     except requests.exceptions.RequestException as e:
-        return ClockinResult(False, f"[旧版1] 提交失败：{e}", api_version="old1")
+        return ClockinResult(False, f"[旧版1] 提交请求网络异常，无法确认结果（{e}）", api_version="old1", unconfirmed=True)
 
-    return ClockinResult(True, "[旧版1] 打卡成功", detail=resp.text, api_version="old1")
+    return _judge_submit_result(resp, "旧版1", "old1", "打卡", on_log)
 
 
 # --------------------------------------------------------------------------- #
@@ -474,9 +660,9 @@ def _old_clockin2(
                 data=payload,
             )
         except requests.exceptions.RequestException as e:
-            return ClockinResult(False, f"[旧版2] 提交失败：{e}", api_version="old2")
+            return ClockinResult(False, f"[旧版2] 提交请求网络异常，无法确认结果（{e}）", api_version="old2", unconfirmed=True)
 
-        return ClockinResult(True, "[旧版2] 打卡成功", detail=resp.text, api_version="old2")
+        return _judge_submit_result(resp, "旧版2", "old2", "打卡", on_log)
 
     return ClockinResult(False, "[旧版2] 未找到可用的实习打卡任务", api_version="old2")
 
@@ -506,22 +692,49 @@ def clockin_main(
     if plan is None:
         return ClockinResult(False, "无法确定目标计划，请在配置中指定 planId")
 
-    # 3. 幂等检查（D4）
-    existing = today_clockin_status(session, plan.plan_id, on_log)
-    if existing is not None:
-        # TODO: 待抓真实响应后完善——区分 type=0/1 的判断逻辑
-        _log(on_log, f"[幂等] 今日已有打卡记录：{existing}")
-        # 保守起见暂不跳过，等字段结构确认后再启用跳过逻辑
+    # 3. 幂等检查（D4）：上班打过只拦上班、下班打过只拦下班；未签到属于正常可打状态
+    today_status = today_clockin_status(session, plan.plan_id, on_log)
+    if not today_status.ok:
+        if "登录失效" in today_status.error_msg:
+            return ClockinResult(False, "登录失效，请重新登录")
+        # 查询失败时无法确认是否已打卡，为防重复提交直接停止，不发任何打卡请求
+        return ClockinResult(False, f"获取今日打卡状态失败（{today_status.error_msg}），为防重复提交已停止")
+
+    already = _already_signed_result(clockin_type, today_status)
+    if already is not None:
+        _log(on_log, f"[幂等] {already.message}，跳过本次提交")
+        return already
 
     # 4. 三段回退链
-    result = _new_clockin(session, plan, clockin_type, config, on_log)
-    if result.success or "登录失效" in result.message:
+    #    · 成功 / 已打卡跳过 / 无法确认 / HTTP明确拒绝 / 登录失效 → 立即返回，不再回退
+    #    · 其余情况 → 回退到下一条链路，并把各链路的原因与原始返回汇总到最终结果里
+    attempts: list[str] = []
+    details: list[str] = []
+
+    result = _new_clockin(session, plan, clockin_type, config, on_log, today_status=today_status)
+    attempts.append(result.message)
+    if result.detail:
+        details.append(f"[新版原始返回] {result.detail[:2000]}")
+    if result.success or result.already_done or result.unconfirmed or result.no_fallback or "登录失效" in result.message:
         return result
 
-    _log(on_log, f"[回退] 新版未命中（{result.message}），尝试旧版页面1")
+    _log(on_log, f"[回退] 新版未成功（{result.message}），尝试旧版页面1")
     result = _old_clockin1(session, clockin_type, config, on_log)
-    if result.success:
+    attempts.append(result.message)
+    if result.detail:
+        details.append(f"[旧版1原始返回] {result.detail[:2000]}")
+    if result.success or result.unconfirmed or result.no_fallback:
         return result
 
-    _log(on_log, f"[回退] 旧版1未命中（{result.message}），尝试旧版页面2")
-    return _old_clockin2(session, clockin_type, config, on_log)
+    _log(on_log, f"[回退] 旧版1未成功（{result.message}），尝试旧版页面2")
+    result = _old_clockin2(session, clockin_type, config, on_log)
+    attempts.append(result.message)
+    if result.detail:
+        details.append(f"[旧版2原始返回] {result.detail[:2000]}")
+    if result.success or result.unconfirmed or result.no_fallback or "登录失效" in result.message:
+        return result
+
+    return ClockinResult(
+        False, "；".join(attempts),
+        detail="\n".join(details)[:6000], api_version=result.api_version,
+    )
