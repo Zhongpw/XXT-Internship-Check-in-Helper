@@ -46,7 +46,7 @@ def protect(data: bytes, *, argtypes: bool, use_last_error: bool, flags: int) ->
     src, _b = blob(data)
     out = DATA_BLOB()
     ctypes.set_last_error(0)
-    ok = bool(f(ctypes.byref(src), None, ctypes.byref(out), None, None, flags, None))
+    ok = bool(f(ctypes.byref(src), None, None, None, None, flags, ctypes.byref(out)))
     err = ctypes.get_last_error() if use_last_error else ctypes.GetLastError()
     cipher = b""
     if ok:
@@ -64,7 +64,7 @@ def unprotect(cipher: bytes, *, use_last_error: bool) -> tuple[bool, int, bytes]
     src, _b = blob(cipher)
     out = DATA_BLOB()
     ctypes.set_last_error(0)
-    ok = bool(f(ctypes.byref(src), None, ctypes.byref(out), None, None, 0x1, None))
+    ok = bool(f(ctypes.byref(src), None, None, None, None, 0x1, ctypes.byref(out)))
     err = ctypes.get_last_error() if use_last_error else ctypes.GetLastError()
     plain = b""
     if ok:

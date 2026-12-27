@@ -33,9 +33,9 @@ _CRYPTPROTECT_UI_FORBIDDEN = 0x1  # 禁止弹出任何 UI
 
 DPAPI_UNAVAILABLE_MSG = "当前平台不支持 DPAPI，密码将以明文保存"
 DPAPI_87_HINT = (
-    "Win32 错误码 87：当前系统拒绝了本进程的 DPAPI 调用（已排除参数问题）。"
+    "Win32 错误码 87：DPAPI 参数无效或当前系统拒绝了本进程的 DPAPI 调用。"
     "可在 config.json 中设置 \"secret_store\": \"keyfile\" 改用密钥文件方案，"
-    "或运行 python tools/dpapi_diagnose.py 复测（见 README「已知问题」）"
+    "或运行 python tools/dpapi_diagnose.py 复测"
 )
 KEYFILE_DIR_NAME = "XXT-CheckinHelper"
 KEYFILE_NAME = "secret.key"
@@ -94,8 +94,13 @@ def _call(func_name: str, data: bytes) -> bytes:
     except (OSError, AttributeError) as exc:
         raise SecretDecryptError(f"无法加载 crypt32（{exc}）") from exc
 
+    descr_type = (
+        ctypes.POINTER(wintypes.LPWSTR)
+        if func_name == "CryptUnprotectData"
+        else wintypes.LPCWSTR
+    )
     func.argtypes = [
-        ctypes.POINTER(_DataBlob), wintypes.LPCWSTR, ctypes.POINTER(_DataBlob),
+        ctypes.POINTER(_DataBlob), descr_type, ctypes.POINTER(_DataBlob),
         ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DataBlob),
     ]
     func.restype = wintypes.BOOL
@@ -104,12 +109,11 @@ def _call(func_name: str, data: bytes) -> bytes:
 
     src, _src_buf = _blob(data)
     out = _DataBlob()
-    ok = func(ctypes.byref(src), None, ctypes.byref(out), None, None, _CRYPTPROTECT_UI_FORBIDDEN, None)
+    # Win32 签名：pDataIn, szDataDescr/ppszDataDescr, pOptionalEntropy, pvReserved, pPromptStruct, dwFlags, pDataOut
+    ok = func(ctypes.byref(src), None, None, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out))
     if not ok:
         code = ctypes.get_last_error()
         if code == 87:
-            # 已用 .NET 生成的合法密文交叉验证：解密方向同样返回 87，说明不是参数 / 绑定问题，
-            # 而是当前系统拒绝 Python 进程的 DPAPI 调用（策略 / 系统版本 / 安全软件）。
             hint = DPAPI_87_HINT
         elif func_name == "CryptUnprotectData":
             hint = "数据不是由当前 Windows 账户加密，或文件已损坏"

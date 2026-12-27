@@ -218,6 +218,17 @@ class SubmitLogPrivacyTest(unittest.TestCase):
         self.assertNotIn(s.user_uid, text, "cxid（学生 uid）只能以掩码出现")
         self.assertIn("***6789", text)
 
+    def test_submit_network_exception_does_not_leak_cxid(self):
+        s = RoutingSession({"result": 1, "errorMsg": "未签到", "data": None}, [])
+        def boom(url, **kw):
+            raise requests.exceptions.ReadTimeout(f"POST {url} timed out")
+        s.post = boom
+        result = clockin.clockin_main(s, "0", self.CFG, lambda _m: None)
+        self.assertFalse(result.success)
+        self.assertTrue(result.unconfirmed)
+        self.assertIn("ReadTimeout", result.message)
+        self.assertNotIn(s.user_uid, result.message, "异常原文中的完整 URL（含 cxid）不得外泄")
+
 
 if __name__ == "__main__":
     unittest.main()

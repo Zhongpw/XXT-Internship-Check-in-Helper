@@ -570,6 +570,72 @@ class SilentMainGuardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             config_module.normalize_location("190,30")
 
+    def test_uses_clockin_type_default_when_cli_flag_omitted(self):
+        import silent_main
+        fake_auth = mock.Mock(ok=True, session=object(), error_msg="")
+        fake_res = mock.Mock(already_done=False, success=True, api_version="new", message="ok", unconfirmed=False)
+        with mock.patch.object(sys, "argv", ["silent_main.py"]), \
+                mock.patch("silent_main.load_config_ex", return_value=(self.CFG | {"clockin_type_default": "1"}, "")), \
+                mock.patch("silent_main.ensure_dirs", return_value=(True, "")), \
+                mock.patch("silent_main.check_writable", return_value=(True, "")), \
+                mock.patch("silent_main.random.randint", return_value=0), \
+                mock.patch("silent_main.login", return_value=fake_auth), \
+                mock.patch("silent_main.clockin_main", return_value=fake_res) as m_clockin, \
+                mock.patch("silent_main.log_message") as m_log, \
+                mock.patch("silent_main._write_last_error"), \
+                mock.patch("silent_main._notify_failure"):
+            code = silent_main.main()
+            self.assertEqual(code, 0)
+            self.assertEqual(m_clockin.call_args.args[1], "1")
+            # 确认传递给 clockin_main 的 on_log 会脱敏密码
+            m_log.reset_mock()
+            on_log = m_clockin.call_args.kwargs["on_log"]
+            on_log("server echoed SECRET here", "WARNING")
+            logged = m_log.call_args.args[0]
+            self.assertNotIn("SECRET", logged)
+            self.assertIn("***", logged)
+            self.assertEqual(m_log.call_args.args[1], "WARNING")
+
+    def test_invalid_clockin_type_default_fails_before_login(self):
+        import silent_main
+        with mock.patch.object(sys, "argv", ["silent_main.py"]), \
+                mock.patch("silent_main.load_config_ex", return_value=(self.CFG | {"clockin_type_default": "9"}, "")), \
+                mock.patch("silent_main.ensure_dirs", return_value=(True, "")), \
+                mock.patch("silent_main.check_writable", return_value=(True, "")), \
+                mock.patch("silent_main.login") as m_login, \
+                mock.patch("silent_main.log_message"), \
+                mock.patch("silent_main._write_last_error"), \
+                mock.patch("silent_main._notify_failure") as m_notify:
+            code = silent_main.main()
+        self.assertEqual(code, 2)
+        m_login.assert_not_called()
+        self.assertIn("clockin_type_default", m_notify.call_args.args[0])
+
+    def test_dir_check_failure_notifies_user(self):
+        import silent_main
+        with mock.patch.object(sys, "argv", ["silent_main.py", "--type", "0"]), \
+                mock.patch("silent_main.ensure_dirs", return_value=(False, "access denied")), \
+                mock.patch("silent_main.log_message"), \
+                mock.patch("silent_main._write_last_error"), \
+                mock.patch("silent_main._notify_failure") as m_notify, \
+                mock.patch("builtins.print"):
+            code = silent_main.main()
+        self.assertEqual(code, 2)
+        m_notify.assert_called_once()
+        self.assertIn("目录创建失败", m_notify.call_args.args[0])
+
+        with mock.patch.object(sys, "argv", ["silent_main.py", "--type", "0"]), \
+                mock.patch("silent_main.ensure_dirs", return_value=(True, "")), \
+                mock.patch("silent_main.check_writable", return_value=(False, "软件目录不可写")), \
+                mock.patch("silent_main.log_message"), \
+                mock.patch("silent_main._write_last_error"), \
+                mock.patch("silent_main._notify_failure") as m_notify, \
+                mock.patch("builtins.print"):
+            code = silent_main.main()
+        self.assertEqual(code, 2)
+        m_notify.assert_called_once()
+        self.assertIn("不可写", m_notify.call_args.args[0])
+
 
 class CheckinLockTest(IsolatedConfigMixin, unittest.TestCase):
     CFG = {"address": "测试地址", "location": "113.264,23.129", "remark": ""}

@@ -313,6 +313,32 @@ class MainWindowOfflineTest(unittest.TestCase):
         self.assertEqual(self.window.status_label.text(), "结果待人工核对")
         self.assertEqual(self._show_message_title(), "无法确认打卡结果")
 
+    def test_clockin_failure_logs_do_not_dump_raw_detail(self):
+        self._fill_valid_form()
+        secret_detail = '{"address":"绝密地址999","cxid":"1234567890","geolocation":"113.1,34.2"}'
+        for unconfirmed in (False, True):
+            r = ClockinResult(False, "[新版]打卡失败", detail=secret_detail, unconfirmed=unconfirmed)
+            self.window._on_clockin_done(r)
+        all_log = self._read_all_log_text() + self.window.log_view.toPlainText()
+        self.assertNotIn("绝密地址999", all_log)
+        self.assertNotIn("1234567890", all_log)
+        self.assertNotIn("原始返回", all_log)
+
+    def test_corrupt_config_shows_warning_on_reload_and_init(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            f.write("{broken json")
+        QMessageBox.warning.reset_mock()  # type: ignore[attr-defined]
+        self.window.reload_config()
+        QMessageBox.warning.assert_called_once()  # type: ignore[attr-defined]
+        self.assertEqual(self.window.status_label.text(), "配置加载异常")
+        self.assertIn("JSON", QMessageBox.warning.call_args.args[2])  # type: ignore[attr-defined]
+
+        QMessageBox.warning.reset_mock()  # type: ignore[attr-defined]
+        win2 = gui_mod.MainWindow()
+        self.addCleanup(win2.close)
+        QMessageBox.warning.assert_called_once()  # type: ignore[attr-defined]
+        self.assertEqual(win2.status_label.text(), "配置加载异常")
+
     def test_online_pick_plan_and_save(self):
         self.window.username_edit.setText("u1")
         self.window.password_edit.setText("pw")

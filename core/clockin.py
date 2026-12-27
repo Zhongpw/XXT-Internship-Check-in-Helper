@@ -141,7 +141,11 @@ def judge_submit_response(resp: requests.Response) -> tuple[str, str]:
                 ).strip()
         except ValueError:
             pass
-        return SUBMIT_FAILED, (f"HTTP {status}：{reason}" if reason else f"HTTP {status}")
+        msg = f"HTTP {status}：{reason}" if reason else f"HTTP {status}"
+        if status >= 500:
+            # 写请求遇到 5xx（如 500/502/504），服务端可能已处理请求，不能断言失败
+            return SUBMIT_UNCONFIRMED, msg
+        return SUBMIT_FAILED, msg
 
     try:
         data = resp.json()
@@ -538,9 +542,10 @@ def _new_clockin(
         # 打卡提交是非幂等写请求：超时后绝不自动重试（请求可能已被处理）
         resp = request_with_retry(session.post, add_url, data=payload, retry_on_timeout=False)
     except requests.exceptions.RequestException as e:
-        # POST 已发出但网络异常属于结果未知，绝不回退到旧链路重复提交
+        # POST 已发出但网络异常属于结果未知，绝不回退到旧链路重复提交；
+        # 仅保留异常类型名，避免异常文本中的完整 URL 泄露 cxid
         return ClockinResult(
-            False, f"[新版] 提交请求网络异常，无法确认结果（{e}），请手动核对后再操作",
+            False, f"[新版] 提交请求网络异常，无法确认结果（{type(e).__name__}），请手动核对后再操作",
             api_version="new", unconfirmed=True,
         )
 
@@ -626,7 +631,7 @@ def _old_clockin1(
             retry_on_timeout=False,
         )
     except requests.exceptions.RequestException as e:
-        return ClockinResult(False, f"[旧版1] 提交请求网络异常，无法确认结果（{e}）", api_version="old1", unconfirmed=True)
+        return ClockinResult(False, f"[旧版1] 提交请求网络异常，无法确认结果（{type(e).__name__}）", api_version="old1", unconfirmed=True)
 
     return _judge_submit_result(resp, "旧版1", "old1", "打卡", on_log)
 
@@ -742,7 +747,7 @@ def _old_clockin2(
                 retry_on_timeout=False,
             )
         except requests.exceptions.RequestException as e:
-            return ClockinResult(False, f"[旧版2] 提交请求网络异常，无法确认结果（{e}）", api_version="old2", unconfirmed=True)
+            return ClockinResult(False, f"[旧版2] 提交请求网络异常，无法确认结果（{type(e).__name__}）", api_version="old2", unconfirmed=True)
 
         return _judge_submit_result(resp, "旧版2", "old2", "打卡", on_log)
 

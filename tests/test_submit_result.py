@@ -112,7 +112,11 @@ class JudgeSubmitResponseTest(unittest.TestCase):
             (_json("u", {"success": True}), SUBMIT_UNCONFIRMED),
             (FakeResponse("u", 200, "<html>login</html>"), SUBMIT_UNCONFIRMED),
             (FakeResponse("u", 200, ""), SUBMIT_UNCONFIRMED),
-            (FakeResponse("u", 500, "server error"), SUBMIT_FAILED),
+            (FakeResponse("u", 400, '{"errorMsg": "bad"}'), SUBMIT_FAILED),
+            (FakeResponse("u", 403, "forbidden"), SUBMIT_FAILED),
+            (FakeResponse("u", 500, "server error"), SUBMIT_UNCONFIRMED),
+            (FakeResponse("u", 502, "bad gateway"), SUBMIT_UNCONFIRMED),
+            (FakeResponse("u", 504, "gateway timeout"), SUBMIT_UNCONFIRMED),
         ]
         for resp, expected in cases:
             with self.subTest(text=resp.text, status=resp.status_code):
@@ -161,6 +165,16 @@ class FallbackChainTest(unittest.TestCase):
         self.assertFalse(result.unconfirmed)
         self.assertEqual(result.api_version, "new")
         self.assertFalse(session.was_requested("form/mobile/signIndex"))
+
+    def test_http_5xx_is_unconfirmed_and_does_not_fall_back(self):
+        session = FakeSession([FakeResponse("u", 502, "bad gateway")])
+        result = clockin_main(session, "0", CONFIG | {"legacy_fallback": True})
+        self.assertFalse(result.success)
+        self.assertTrue(result.unconfirmed)
+        self.assertIn("502", result.message)
+        self.assertFalse(session.was_requested("form/mobile/signIndex"))
+        self.assertFalse(session.was_requested("base/cacheUserOrg"))
+        self.assertEqual(len(session.submit_posts), 1)
 
 
 if __name__ == "__main__":

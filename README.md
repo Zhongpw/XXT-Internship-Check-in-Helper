@@ -81,7 +81,7 @@ python silent_main.py --type 0
 python silent_main.py --type 1
 ```
 
-> 注意：`--type` 不传时目前固定默认 `0`（上班），不会自动读取 `clockin_type_default` 配置（见「已知问题」）。
+> 注意：`--type` 不传时读取配置中的 `clockin_type_default`（`"0"`=上班，`"1"`=下班，默认 `"0"`）；该值不是 `"0"`/`"1"` 时程序会在登录前报配置错误并退出（退出码 2）。
 
 ### 4.4 运行传统命令行菜单
 
@@ -102,7 +102,7 @@ build_all.bat
 - 产物位于 `dist/` 目录：
   - `dist/打卡助手.exe`（PyQt5 桌面端，约 40 MB）
   - `dist/后台打卡.exe`（静默端，约 12 MB，不含 PyQt5/tkinter）
-- **分发前请手动**在 `dist/` 下新建 `config/` 文件夹并复制 `config/config.example.json` 进去，同时附上使用说明（`build_all.bat` 当前不会自动复制，见「已知问题」）。
+- `build_all.bat` 会在构建后自动初始化 `dist\config\`（复制示例配置；不存在 `config.json` 时生成一份字段全空、不含任何凭据的默认配置），分发时只需让使用者首次用 `打卡助手.exe` 填写并保存即可，见下文说明。
 - 打包后的程序读取的是 **exe 同级目录** 下的 `config/config.json` 和 `logs/`，不是源码目录的配置（与启动时的工作目录无关，已用 `Start-Process -WorkingDirectory C:\` 验证）。首次直接双击 `后台打卡.exe` 若提示"配置缺失"，可先用同目录下的 `打卡助手.exe` 填写并保存配置（注意源码运行与 exe 运行的配置目录不共享，也可手动放置 `config/config.json`）。
 - **必须在已激活的环境中打包**（`conda activate xxt` 后再运行 `build_all.bat`）。若直接用 conda 环境内的 python 调 PyInstaller 而未激活，`_ctypes` 所需的 `ffi-8.dll`（位于环境的 `Library\bin`）不会被收集，exe 启动即报 `Unhandled exception in script … DLL load failed while importing _ctypes`。打包后请至少做一次启动冒烟（见 7.1）。
 - `build_all.bat` 会初始化 `dist\config\`：复制 `config.example.json`，并在 **不存在** `config.json` 时生成一份字段全空的默认配置（不含任何凭据，`secret_store` 为默认的 `dpapi`；已存在的 `dist\config\config.json` 不会被覆盖）。后台 exe 读到空配置会提示"配置缺失"，不会拿占位文字去登录。
@@ -131,7 +131,7 @@ build_all.bat
 | `pictureAry` | 否 | `[]` | 已上传图片的 objectid 数组（JSON 数组或逗号分隔字符串），也可在 GUI 中上传添加 |
 | `planId` | 否 | `""` | 指定实习计划 ID；留空且只有一个进行中计划时自动选择，多个进行中计划时需指定 |
 | `amap_key` | 否 | `""` | 高德 Web 服务 API Key，用于 POI 选址 |
-| `clockin_type_default` | 否 | `"0"` | 预留的默认打卡类型（`"0"`=上班，`"1"`=下班）；**当前静默入口尚未读取该配置** |
+| `clockin_type_default` | 否 | `"0"` | 静默模式（`后台打卡.exe` / `silent_main.py`）不传 `--type` 时使用的默认打卡类型（`"0"`=上班，`"1"`=下班）；命令行显式传入 `--type` 时以命令行为准 |
 | `legacy_fallback` | 否 | `false` | 新版提交业务失败后是否回退旧版 1/2 链路。**默认关闭**；仅在确认学校仍使用旧版实习系统时设为 `true` |
 | `secret_store` | 否 | `"dpapi"` | `password` / `amap_key` 的落盘加密方案。`"dpapi"`：Windows DPAPI（密文前缀 `dpapi:`，只能由加密时的 Windows 账户解密）；`"keyfile"`：使用 `%LOCALAPPDATA%\XXT-CheckinHelper\secret.key` 中的随机密钥加密（密文前缀 `keyfile:`）。该文件在首次保存时自动生成，**不要删除或提交到 Git**；删除后旧的 `keyfile:` 密文无法恢复，只能重新填写密码。其它取值会导致配置加载失败，不会回退为明文。两种密文可互相读取，切换方案后会在下次加载时自动重新加密 |
 
@@ -158,7 +158,7 @@ build_all.bat
 | `2` | 配置目录不可写或必填配置缺失（弹窗提醒） |
 | `3` | 登录失败（弹窗提醒，写 `logs/last_error.txt`） |
 
-> 若发生未捕获的异常（例如接口返回非 JSON 内容导致解析崩溃），进程会直接异常退出，此时不保证写出 `last_error.txt` 或弹出提示（见「已知问题」）。
+> 未捕获的异常由 `silent_main.py` 的全局兜底处理：写出脱敏后的日志与 `logs/last_error.txt`、弹出失败提示并返回退出码 `1`，不会无提示地异常退出。
 
 ### 5.4 配合 Windows 任务计划程序定时打卡
 
@@ -180,7 +180,7 @@ build_all.bat
    - 配置仍含账号、学校、地址与经纬度等个人信息，请勿把该文件发给他人或提交到 Git。仓库已将其加入 `.gitignore`，请勿使用 `git add -f` 强制添加。
    - GUI 手动打卡与后台静默打卡同时运行时，由 `logs/checkin.lock` 文件锁互斥，后到的一方会提示"另一进程正在打卡"并跳过提交；进程异常退出残留的锁超过 15 分钟会被自动清理。
    - `logs/` 下的日志会记录考勤时间、地点和原始接口响应，包含个人敏感信息；对外分享日志或截图前请先脱敏。
-   - 登录密码若包含 `&`、`+`、`=`、`#`、`%` 等特殊字符，当前版本可能因 URL 拼接未编码而登录失败（见「已知问题」）。
+   - 登录参数已改为 URL 编码传输，密码含 `&`、`+`、`=`、`#`、`%` 等特殊字符时可正常登录（见第 8 节第 2 项）。
 2. **真实考勤与幂等边界**：
    - 幂等判断依赖接口返回的 `sclockinStatus` / `eclockinStatus` 字段。若查询今日状态接口失败（网络异常、非预期返回等），程序会**宁可停止也不盲目提交**。
    - 未打卡日提交时表单中的每日记录 `id` 为空字符串（符合新建记录逻辑），但该分支**尚未在真实“未打卡日”用脚本完成过首卡端到端验证**；首次在正式日使用前，建议在学习通官方 App 确认规则并关注首次运行日志。
@@ -215,10 +215,9 @@ python -m unittest tests.test_gui -v
 
 以下事项不影响当前版本运行，但尚未闭环，记录在此供后续处理：
 
-- **本机 DPAPI 持续返回错误 87（系统级原因待定位）**：已排除代码绑定、参数、DLL 来源与 Python 构建因素，当前该机器依赖 `secret_store: "keyfile"` 运行。`keyfile` 方案的防护弱于 DPAPI：能登录当前 Windows 账户的人可以同时拿到密钥与密文。后续可在系统更新后运行 `python tools\dpapi_diagnose.py` 复测，恢复后把 `secret_store` 改回 `"dpapi"` 并重新保存即可。
-- **`secret.key` 需自行离线备份**：密钥文件位于 `%LOCALAPPDATA%\XXT-CheckinHelper\secret.key`，不会随项目或 `dist\` 一起备份。删除该文件、重装系统或更换账户后，已有的 `keyfile:` 密文无法恢复，只能重新填写密码并保存（会生成新密钥）。清理 `dist\` 之前也请先备份 `dist\config\config.json`。
+- **`secret.key` 需自行离线备份**（仅 `keyfile` 方案涉及）：密钥文件位于 `%LOCALAPPDATA%\XXT-CheckinHelper\secret.key`，不会随项目或 `dist\` 一起备份。删除该文件、重装系统或更换账户后，已有的 `keyfile:` 密文无法恢复，只能重新填写密码并保存（会生成新密钥）。清理 `dist\` 之前也请先备份 `dist\config\config.json`。
 - **待真实环境实测的项（见 7.1）**：图片上传成功与断网提示；高德 POI 搜索与错误 Key 的日志脱敏；旧版链路的 session 隔离与提交后重定向处理。单测已覆盖对应逻辑，但尚未在真实接口上抽检。
-- **5.3 节文案待修订**：其中"未捕获异常不保证写出 `last_error.txt` 或弹出提示"的描述已过时——P1 已为静默入口加入全局异常兜底，未预期异常会写出脱敏后的日志与 `last_error.txt` 并返回退出码 1。待后续统一修订该节文字。
+- **新版提交返回 `HTTP 400：无权限` 待定位**：截至 2026-12-28 的日志中，工具自身的新版提交（`addclockin`）均被服务端以 `HTTP 400`、`errorMsg="无权限"` 拒绝，而登录、计划查询与幂等检查均正常，且提交参数与此前版本一致（非近期修改引入）。可能与提交参数（固定坐标/地址）、签到时间窗口或服务端校验规则有关，尚未定位；需在真实签到时段复测并对照官方客户端的请求。
 - **自动化打卡的账号与接口风险**：模拟定位打卡可能触发平台风控或账号限制，请自行评估使用；学习通接口字段或流程变更会导致打卡失败，需要按 `logs/` 中的记录调整 `core/` 代码。
 
 ## 8. 已知问题 / 待办事项
@@ -227,24 +226,20 @@ python -m unittest tests.test_gui -v
 
 ### 高优先级（影响安全或定时任务正确性）
 
-0. **本机 DPAPI 对 Python 进程返回 Win32 错误码 87（`core/secrets.py`）**
-   - 现象：GUI 启动时日志出现 `敏感字段加密迁移失败（加密 password 失败：CryptProtectData 失败 … 错误码 87）`，点击"保存配置"或打卡前自动保存时弹窗"加密 password 失败 … 配置未保存"。
-   - 已排除：`DATA_BLOB` 定义与对齐、`argtypes` / `restype`、可选参数、DLL 来源（System32）、Python 构建与签名（python.org 与 conda 均复现）、是否在其它进程树内运行。用 .NET 刚生成的合法密文让 Python 解密同样返回 87，说明问题不在调用参数。
-   - 已确认：同一账户下 Windows PowerShell 5.1（.NET Framework）与 pwsh（.NET 10）调用 `CryptProtectData` 均成功；仅 Python 进程被拒绝。当前系统为 Windows 11 Insider 26300，具体策略来源无法从用户态进一步定位。
-   - 影响：本机 DPAPI 方案下**无法保存配置**（程序按设计拒绝明文落盘，不会静默降级）；已存在的明文配置仍可读取和打卡。
-   - 处理：在 `config/config.json` 中手动加上 `"secret_store": "keyfile"`（见 5.1 字段表），保存配置时改用密钥文件加密；或在开始菜单打开的 PowerShell 中运行 `python tools\dpapi_diagnose.py` 复测 DPAPI 是否恢复。
+0. **~~本机 DPAPI 对 Python 进程返回 Win32 错误码 87（`core/secrets.py`）~~ —— 已修复（历史结论有误）**
+   - 根因：旧代码调用 `CryptProtectData` / `CryptUnprotectData` 时参数顺序错位，把输出缓冲区指针 `pDataOut` 传成了 `None`，系统因此返回 87（参数无效）。当时 `tools/dpapi_diagnose.py` 存在同样的调用错误，所以"各种写法均返回 87、仅 Python 被系统拒绝"的早期结论不成立，并非系统策略限制。
+   - 修复：按 Win32 签名传入 `pDataIn, szDataDescr, pOptionalEntropy, pvReserved, pPromptStruct, dwFlags, pDataOut`，并区分两个函数第二个参数的类型。修复后运行 `python tools\dpapi_diagnose.py`，本机 `CryptProtectData` 全部成功（`GetLastError=0`）。
+   - 现状：默认方案 `secret_store: "dpapi"` 在本机可用；已经用 `keyfile` 保存的配置可以继续使用，把 `secret_store` 改回 `"dpapi"` 后在 GUI 重新保存即会自动重新加密。遇到错误 87 时程序仍会提示并拒绝明文落盘（可按提示切换 `keyfile`），不会静默降级。
 
 1. **~~POST 写请求超时仍会自动重试最多 3 次（`core/net.py`）~~ —— 已修复**
    - 现状：三个打卡提交点（新版 / 旧版 1 / 旧版 2）均传入 `retry_on_timeout=False`，超时或连接异常时只发一次请求，结果标记为 `unconfirmed` 交由人工核对。读接口（GET）仍保留 3 次重试。
 2. **~~登录参数未 URL 编码，且登录异常时静默模式日志/`last_error.txt` 可能泄露明文密码~~ —— 已修复**
    - 现状：登录改为 `params=` 交由 requests 编码；登录网络异常只返回异常类型名（不含 URL）；`redact_secret` 下沉到 `core/redact.py`，GUI、静默模式、CLI 三个入口写日志 / `last_error.txt` / 弹窗前统一脱敏。
    - 注意：密码仍以查询参数形式发送（由服务端登录接口决定，已编码）；落盘加密方式见 5.1 的 `secret_store`。
-3. **静默模式未读取 `clockin_type_default` 配置（`silent_main.py`）**
-   - 现状：`--type` 参数默认值写死为 `"0"`（上班）。
-   - **影响**：下班定时任务如果忘记在任务计划程序中显式添加 `--type 1` 参数，会按上班班次检查/提交（幂等开启后通常表现为提示“上班已打卡”而跳过，导致下班漏打）。
-4. **接口返回非 JSON 时缺少全局容错，静默模式异常退出无通知（`core/clockin.py`、`core/diagnostics.py`、`silent_main.py`）**
-   - 现状：多处直接调用 `resp.json()` 未捕获 `ValueError`，`silent_main.main()` 外层也没有全局 `try/except` 兜底。
-   - **影响**：遇到学校接口维护页、风控拦截 HTML 页（HTTP 200 但非 JSON）时程序直接抛异常退出，不写 `last_error.txt`、不弹失败消息框，定时任务静默失败难以察觉。
+3. **~~静默模式未读取 `clockin_type_default` 配置（`silent_main.py`）~~ —— 已修复**
+   - 现状：不传 `--type` 时读取配置中的 `clockin_type_default`，取值不是 `"0"`/`"1"` 时在登录前报配置错误并返回退出码 2。注意：下班定时任务若既不传 `--type 1`、配置默认值又是 `"0"`，仍会按上班班次执行，请二选一明确设置。
+4. **~~接口返回非 JSON 时缺少全局容错，静默模式异常退出无通知（`core/clockin.py`、`core/diagnostics.py`、`silent_main.py`）~~ —— 已修复**
+   - 现状：非 JSON 响应按失败/无法确认处理并记录截断后的摘要；`silent_main.py` 有全局异常兜底，未预期异常会写出脱敏日志与 `logs/last_error.txt`、弹出提示并返回退出码 1。
 5. **未打卡日“首次真实打卡”链路尚未端到端实测，部分成功判定规则未经真实报文验证（`core/clockin.py`）**
    - 现状：`id=""` 空记录 ID 提交、旧版 `saveSign` / `addclockin2` 返回格式统一按 `result==0` 判成功等规则，仅经过离线 mock 验证。
    - **影响**：真实首卡可能出现参数被拒，或因旧版成功报文字段不同被误判为 `unconfirmed`（弹窗提示人工核对）。需在下一次真实未打卡时段观察日志后微调。
@@ -262,7 +257,7 @@ python -m unittest tests.test_gui -v
 9. **旧版 2 多站点循环在首个站点失败即提前终止（`core/clockin.py`）**
    - **影响**：拥有多个实习站点/单位的用户在回退到旧版 2 时，第一个站点提交失败后不会继续尝试后续站点。
 10. **配置校验与损坏提示不完善（`core/config.py`）—— 部分修复**
-    - 已修复：静默模式与 GUI 共用 `normalize_location` 校验经纬度；配置文件 JSON 损坏时写入日志并由 `load_config_ex` 返回可读错误（含行列号），不再 `print`；保存采用"写临时文件 + 原子替换"；密码与高德 Key 以 DPAPI 加密落盘。
+    - 已修复：静默模式与 GUI 共用 `normalize_location` 校验经纬度；配置文件 JSON 损坏时写入日志并由 `load_config_ex` 返回可读错误（含行列号），GUI 启动和重新加载时会弹窗提示，不再 `print`；保存采用"写临时文件 + 原子替换"；密码与高德 Key 按 `secret_store` 方案（默认 DPAPI）加密落盘。
     - 仍存在：`DEFAULT_CONFIG.copy()` 为浅拷贝（`pictureAry` 列表在多实例间共享，当前无实际影响）。
 
 ### 低优先级（交付体验与性能优化）
@@ -270,5 +265,5 @@ python -m unittest tests.test_gui -v
 11. **静默模式随机延迟在幂等检查之前执行（`silent_main.py`）**
     - **影响**：当天已打卡无需提交时，也会白等最长 3 分钟的随机延迟才退出（不影响正确性，仅拉长运行时间）。
 12. **打包脚本与发布产物不完整（`build_all.bat`、`README` 分发说明）**
-    - 现状：`build_all.bat` 不自动把 `config.example.json` 和说明文档复制进 `dist/`；脚本未激活 conda 环境时 `where pyinstaller` 检查会直接失败；在未激活环境调用 conda 的 `pyinstaller` 时会出现 `ffi-8.dll`、`libbz2.dll` 等 DLL 搜索警告。
+    - 现状：`build_all.bat` 已会在构建后初始化 `dist\config\`（见 4.5），但脚本不会自动激活 conda 环境，未激活时 `where pyinstaller` 检查会直接失败；在未激活环境调用 conda 的 `pyinstaller` 时会出现 `ffi-8.dll`、`libbz2.dll` 等 DLL 搜索警告。
     - **影响**：直接复制 `dist/*.exe` 给用户后首次运行提示缺配置，需要手工补建目录和配置文件；跨机器（无 Python/conda 环境电脑）分发尚未完成干净机器验证。

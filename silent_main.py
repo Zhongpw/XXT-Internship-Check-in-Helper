@@ -84,20 +84,21 @@ def main() -> int:
 
 def _main() -> int:
     parser = argparse.ArgumentParser(description="学习通实习打卡 — 静默模式")
-    parser.add_argument("--type", choices=["0", "1"], default="0",
-                        help="0=上班打卡, 1=下班打卡")
+    parser.add_argument("--type", choices=["0", "1"], default=None,
+                        help="0=上班打卡, 1=下班打卡（不传则使用配置中的 clockin_type_default）")
     args = parser.parse_args()
 
-    # 1. 目录检测（D2）
+    # 1. 目录检测（D2）：无控制台 exe 中 stderr 不可见，失败时必须弹窗提示
     ok, err = ensure_dirs()
     if not ok:
-        print(f"[silent] 目录创建失败: {err}", file=sys.stderr)
-        return 2
+        msg = f"目录创建失败：{err}"
+        print(f"[silent] {msg}", file=sys.stderr)
+        return _fail(msg, "", 2)
 
     ok, err = check_writable()
     if not ok:
         print(f"[silent] {err}", file=sys.stderr)
-        return 2
+        return _fail(err, "", 2)
 
     # 2. 加载 + 校验配置（配置损坏 / 密文无法解密时 load_config_ex 给出可读错误）
     config, config_error = load_config_ex()
@@ -114,33 +115,43 @@ def _main() -> int:
         return _fail(f"配置中的经纬度不合法：{exc}，请在「打卡助手.exe」中修正", secret, 2)
 
     clockin_type = args.type
+    if clockin_type is None:
+        clockin_type = str(config.get("clockin_type_default", "0") or "0").strip()
+    if clockin_type not in ("0", "1"):
+        return _fail(
+            f"配置中的 clockin_type_default 不合法：{clockin_type!r}（仅支持 '0' 或 '1'），请在「打卡助手.exe」中修正",
+            secret, 2,
+        )
+
+    def _safe_log(msg: str, level: str = "INFO") -> str:
+        return log_message(redact_secret(msg, secret), level)
 
     # 3. 登录
-    log_message(f"静默模式启动，type={'上班' if clockin_type == '0' else '下班'}")
+    _safe_log(f"静默模式启动，type={'上班' if clockin_type == '0' else '下班'}")
     auth = login(config["username"], config["password"], config.get("schoolid", ""))
     if not auth.ok:
         return _fail(f"登录失败：{auth.error_msg}", secret, 3)
     session = auth.session  # login() 返回的 session 已携带认证 cookie
 
-    log_message("登录成功")
+    _safe_log("登录成功")
 
     # 4. 幂等检查、今日状态查询与目标计划解析统一在 clockin_main 内完成，避免重复请求
     # 5. 随机抖动（D5）—— 避免整点整秒的机器特征
     #    注：若用户今日已打该班次，clockin_main 会在提交前直接返回 already_done，不产生提交请求
     jitter = random.randint(0, 180)
     if jitter > 0:
-        log_message(f"随机延迟 {jitter} 秒")
+        _safe_log(f"随机延迟 {jitter} 秒")
         import time
         time.sleep(jitter)
 
     # 6. 执行打卡（内部含幂等检查，已打卡则安全跳过提交）
-    result = clockin_main(session, clockin_type, config, on_log=log_message)
+    result = clockin_main(session, clockin_type, config, on_log=_safe_log)
 
     if result.already_done:
-        log_message(redact_secret(f"今日已打卡，无需重复提交：{result.message}", secret))
+        _safe_log(f"今日已打卡，无需重复提交：{result.message}")
         return 0
     elif result.success:
-        log_message(redact_secret(f"打卡成功（{result.api_version}）: {result.message}", secret))
+        _safe_log(f"打卡成功（{result.api_version}）: {result.message}")
         return 0
     elif result.unconfirmed:
         # 请求已发出但无法确认成败：同样通知用户，但措辞区分于"确认失败"

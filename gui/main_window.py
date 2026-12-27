@@ -114,7 +114,7 @@ class MainWindow(QMainWindow):
         self.resize(820, 700)
         self.setMinimumSize(680, 560)
 
-        self._config: dict[str, Any] = config_module.load_config()
+        self._config, self._config_error = config_module.load_config_ex()
         self._worker: WorkerThread | None = None
         self._action_buttons: list[QPushButton] = []
         self._current_job_label = ""
@@ -128,7 +128,12 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.apply_config_to_form(self._config)
         self.refresh_logs()
-        self._append_ui_log(f"已读取配置：{paths.CONFIG_PATH}")
+        if self._config_error:
+            self.status_label.setText("配置加载异常")
+            self._log_both(f"配置加载异常：{self._config_error}", level="ERROR")
+            QMessageBox.warning(self, "配置加载异常", self._config_error)
+        else:
+            self._append_ui_log(f"已读取配置：{paths.CONFIG_PATH}")
 
     # ------------------------------------------------------------------ #
     # UI 构建
@@ -353,10 +358,15 @@ class MainWindow(QMainWindow):
         self.amap_key_edit.setText(str(cfg.get("amap_key", "") or ""))
 
     def reload_config(self) -> dict[str, Any]:
-        self._config = config_module.load_config()
+        self._config, self._config_error = config_module.load_config_ex()
         self.apply_config_to_form(self._config)
         self.refresh_logs()
-        self._append_ui_log(f"已重新读取配置：{paths.CONFIG_PATH}")
+        if self._config_error:
+            self.status_label.setText("配置加载异常")
+            self._log_both(f"配置加载异常：{self._config_error}", level="ERROR")
+            QMessageBox.warning(self, "配置加载异常", self._config_error)
+        else:
+            self._append_ui_log(f"已重新读取配置：{paths.CONFIG_PATH}")
         return dict(self._config)
 
     @staticmethod
@@ -582,14 +592,14 @@ class MainWindow(QMainWindow):
             self._log_both(f"今日已打卡（跳过提交）：{result.message}")
             self._show_message(QMessageBox.Information, "今日已打卡", result.message)
             return
-        detail = self._redact_password(result.detail[:1000])
         if result.success:
             self.status_label.setText("打卡成功")
             self._log_both(f"打卡成功（{result.api_version}）：{result.message}")
             self._show_message(QMessageBox.Information, "打卡成功", result.message)
         elif result.unconfirmed:
             self.status_label.setText("结果待人工核对")
-            self._log_both(f"结果无法确认：{self._redact_password(result.message)}\n原始返回：{detail}", "ERROR")
+            # 提交响应摘要已由 core/clockin.py 写入日志，此处不再把可能含位置 / cxid 的原文落盘
+            self._log_both(f"结果无法确认：{self._redact_password(result.message)}", "ERROR")
             self._show_message(
                 QMessageBox.Warning,
                 "无法确认打卡结果",
@@ -597,7 +607,7 @@ class MainWindow(QMainWindow):
             )
         else:
             self.status_label.setText("打卡失败")
-            self._log_both(f"打卡失败：{self._redact_password(result.message)}\n原始返回：{detail}", "ERROR")
+            self._log_both(f"打卡失败：{self._redact_password(result.message)}", "ERROR")
             self._show_message(QMessageBox.Critical, "打卡失败", self._redact_password(result.message))
 
     # ------------------------------------------------------------------ #
