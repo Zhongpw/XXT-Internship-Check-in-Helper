@@ -46,8 +46,8 @@
 ### 4.1 获取源码并准备环境
 
 ```powershell
-git clone https://github.com/Zhongpw/ChaoXingshixidaka3.git
-cd ChaoXingshixidaka3
+git clone https://github.com/Zhongpw/XXT-Internship-Check-in-Helper.git
+cd XXT-Internship-Check-in-Helper
 
 # 推荐创建独立环境（任选一种）
 python -m venv .venv
