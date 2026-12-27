@@ -392,15 +392,27 @@ class MainWindow(QMainWindow):
             return False, msg
 
         ok, err = config_module.save_config(cfg)
+        # 本机 DPAPI 被系统拒绝（错误 87）且当前仍是默认 dpapi 方案：显式询问是否切换 keyfile，
+        # 用户点「是」才重试保存；点「否」保持失败并保留表单输入。绝不静默降级为明文。
+        if (not ok and show_dialog and logic.is_dpapi_87_error(err)
+                and str(cfg.get("secret_store") or "dpapi") != "keyfile"
+                and QMessageBox.question(self, logic.DPAPI_87_SWITCH_TITLE, logic.DPAPI_87_SWITCH_TEXT,
+                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes):
+            cfg = logic.with_keyfile_store(cfg)
+            ok, err = config_module.save_config(cfg)
+            if ok:
+                self._log_both(f"已按用户确认切换为 keyfile 方案保存配置（{paths.CONFIG_PATH}）")
         if not ok:
             if show_dialog:
                 QMessageBox.critical(self, "保存失败", err)
             return False, err
 
+        # 地址与经纬度属于个人位置信息，不写入日志；只记录本次变更了哪些字段
+        changed = sorted(k for k in cfg if cfg.get(k) != self._config.get(k))
         self._config = cfg
         self.status_label.setText("配置已保存")
         self.statusBar().showMessage(f"配置已保存到 {paths.CONFIG_PATH}", 8000)
-        self._log_both(f"配置已保存（地址={cfg['address']}，经纬度={cfg['location']}，planId={cfg['planId'] or '自动'}）")
+        self._log_both(f"配置已保存（变更字段：{', '.join(changed) if changed else '无'}，planId={cfg['planId'] or '自动'}）")
         if show_dialog:
             QMessageBox.information(self, "保存成功", f"配置已保存到：\n{paths.CONFIG_PATH}")
         return True, ""
@@ -486,7 +498,8 @@ class MainWindow(QMainWindow):
         self.last_diagnostics_report = report
         for result in (report.login, report.plans, report.clockin_config, report.today_record, report.user_org):
             if result is not None:
-                self._log_both(f"[诊断] {result.name}: {'通过' if result.ok else '未通过'} - {result.message}")
+                level = "WARNING" if getattr(result, "warning", False) else "INFO"
+                self._log_both(f"[诊断] {result.name}: {'通过' if result.ok else '未通过'} - {result.message}", level)
         summary = self._redact_password(self.last_diagnostics_summary(report))
         self.status_label.setText("连接诊断完成" if (report.login and report.login.ok) else "登录未通过")
         self.refresh_logs()

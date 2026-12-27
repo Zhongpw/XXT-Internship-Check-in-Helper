@@ -6,6 +6,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -13,6 +14,28 @@ from core.clockin import (  # noqa: E402
     SUBMIT_FAILED, SUBMIT_SUCCESS, SUBMIT_UNCONFIRMED,
     clockin_main, judge_submit_response,
 )
+
+# clockin_main 会在 BASE_DIR/logs 下取打卡互斥锁；测试期间指向临时目录，不碰真实日志目录
+_lock_tmp = None
+_lock_patcher = None
+
+
+def setUpModule():
+    global _lock_tmp, _lock_patcher, _clone_patcher
+    import tempfile
+    from core import lock as lock_module
+    _lock_tmp = tempfile.TemporaryDirectory()
+    _lock_patcher = mock.patch.object(lock_module, "CHECKIN_LOCK_PATH", os.path.join(_lock_tmp.name, "checkin.lock"))
+    _lock_patcher.start()
+    # 旧版 2 的克隆 session 直接返回假 session 本身（本文件只验证路由，不触网）
+    _clone_patcher = mock.patch("core.clockin._clone_session", side_effect=lambda session: session)
+    _clone_patcher.start()
+
+
+def tearDownModule():
+    _clone_patcher.stop()
+    _lock_patcher.stop()
+    _lock_tmp.cleanup()
 
 
 class FakeResponse:
@@ -99,9 +122,10 @@ class JudgeSubmitResponseTest(unittest.TestCase):
 
 
 class FallbackChainTest(unittest.TestCase):
-    def test_business_failure_falls_back_and_summarizes(self):
+    def test_business_failure_falls_back_only_when_opted_in(self):
+        # legacy_fallback 默认关闭；显式开启后新版业务失败才回退旧版 1/2 并汇总原因
         session = FakeSession([_json("u", {"result": 1, "errorMsg": "不在签到范围"})])
-        result = clockin_main(session, "0", CONFIG)
+        result = clockin_main(session, "0", CONFIG | {"legacy_fallback": True})
         self.assertFalse(result.success)
         self.assertFalse(result.unconfirmed)
         for tag in ("新版", "旧版1", "旧版2"):
@@ -109,6 +133,16 @@ class FallbackChainTest(unittest.TestCase):
         self.assertIn("不在签到范围", result.message)
         self.assertTrue(session.was_requested("form/mobile/signIndex"))
         self.assertTrue(session.was_requested("base/cacheUserOrg"))
+        self.assertEqual(len(session.submit_posts), 1)
+
+    def test_business_failure_does_not_fall_back_by_default(self):
+        session = FakeSession([_json("u", {"result": 1, "errorMsg": "不在签到范围"})])
+        result = clockin_main(session, "0", CONFIG)
+        self.assertFalse(result.success)
+        self.assertIn("新版", result.message)
+        self.assertNotIn("旧版1", result.message)
+        self.assertFalse(session.was_requested("form/mobile/signIndex"))
+        self.assertFalse(session.was_requested("base/cacheUserOrg"))
         self.assertEqual(len(session.submit_posts), 1)
 
     def test_unrecognized_response_is_unconfirmed_and_does_not_fall_back(self):

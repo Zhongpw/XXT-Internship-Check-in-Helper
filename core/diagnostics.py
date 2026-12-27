@@ -13,16 +13,20 @@ from dataclasses import dataclass, field
 
 import requests
 
+from core.clockin import is_unsign_message
 from core.net import make_session, request_with_retry
+
+NON_JSON_MSG = "响应不是有效 JSON（HTTP 200），可能是登录页、风控拦截页或维护页"
 
 
 @dataclass
 class CheckResult:
-    """单项诊断结果。"""
+    """单项诊断结果。warning=True 表示结果可用但需要留意（如今日尚未打卡）。"""
     name: str
     ok: bool
     message: str = ""
     data: dict = field(default_factory=dict)
+    warning: bool = False
 
 
 @dataclass
@@ -46,13 +50,14 @@ LOGIN_URL = "https://passport2.chaoxing.com/api/login"
 
 def check_login(session: requests.Session, username: str, password: str, schoolid: str = "") -> CheckResult:
     """测试 1：登录。"""
-    params = f"name={username}&pwd={password}&schoolid={schoolid}&verify=0"
-    url = f"{LOGIN_URL}?{params}"
+    # 与 core/auth.py 保持一致：params 交给 requests 编码，不手工拼接查询串
+    params = {"name": username, "pwd": password, "schoolid": schoolid, "verify": "0"}
     try:
-        resp = request_with_retry(session.post, url)
+        resp = request_with_retry(session.post, LOGIN_URL, params=params)
         data = resp.json()
     except requests.exceptions.RequestException as e:
-        return CheckResult("login", False, f"请求失败：{e}")
+        # 异常文本含完整 URL（含 pwd=），只保留异常类型名
+        return CheckResult("login", False, f"请求失败：{type(e).__name__}")
     except ValueError:
         return CheckResult("login", False, "响应不是有效 JSON")
 
@@ -72,7 +77,10 @@ def check_my_plan_list(session: requests.Session) -> CheckResult:
     if resp.url != url:
         return CheckResult("plans", False, "被重定向，登录已失效")
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        return CheckResult("plans", False, NON_JSON_MSG)
     if data.get("result") == 0 and data.get("data"):
         return CheckResult("plans", True, f"找到 {len(data['data'])} 个实习计划",
                            data={"count": len(data["data"])})
@@ -111,7 +119,10 @@ def check_clockin_config(session: requests.Session) -> CheckResult:
     if resp.url != url:
         return CheckResult("clockin_config", False, "被重定向")
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        return CheckResult("clockin_config", False, NON_JSON_MSG)
     if data.get("result") == 0 and data.get("data"):
         cfg = data["data"]
         return CheckResult("clockin_config", True,
@@ -136,16 +147,19 @@ def check_today_record(session: requests.Session) -> CheckResult:
     if resp.url != url:
         return CheckResult("today_record", False, "被重定向")
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        return CheckResult("today_record", False, NON_JSON_MSG)
     if data.get("result") == 0 and data.get("data"):
         rec = data["data"]
         return CheckResult("today_record", True,
                            f"clockinId={rec.get('id', 'N/A')}, recruitId={rec.get('recruitId', 'N/A')}",
                            data=dict(rec))
     err_msg = str(data.get("errorMsg") or "").strip()
-    if data.get("result") == 0 or err_msg in ("未签到", "今日未签到"):
-        # 接口在“今日尚未打卡”时返回 errorMsg=未签到，这是正常待打卡状态，不是故障
-        return CheckResult("today_record", True, "接口正常，今日暂未打卡")
+    # 与 core/clockin.today_clockin_status 共用精确匹配口径：只有"未签到 / 今日未签到"才是正常待打卡
+    if data.get("result") == 0 or is_unsign_message(err_msg):
+        return CheckResult("today_record", True, "接口正常，今日暂未打卡", warning=True)
     return CheckResult("today_record", False, err_msg or "未知错误")
 
 

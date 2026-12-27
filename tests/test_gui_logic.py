@@ -21,6 +21,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core import config as config_module
 from gui import logic
 
+try:
+    from tests import fake_dpapi
+except ImportError:  # 以 tests/ 为顶层目录发现时
+    import fake_dpapi
+
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -29,9 +34,14 @@ class GuiLogicTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.cfg_path = os.path.join(self.tmp.name, "config", "config.json")
-        p = mock.patch.object(config_module, "CONFIG_PATH", self.cfg_path)
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (
+            mock.patch.object(config_module, "CONFIG_PATH", self.cfg_path),
+            # load_config_ex 的"自动迁移"提示会写日志；单测不得写进真实 logs/
+            mock.patch.object(config_module, "log_message"),
+            fake_dpapi.patch_fake_dpapi(),  # 单测不依赖当前进程能否真正调用 DPAPI
+        ):
+            p.start()
+            self.addCleanup(p.stop)
 
     @staticmethod
     def valid_values(**overrides):

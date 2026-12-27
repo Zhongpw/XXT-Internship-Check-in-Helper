@@ -34,12 +34,19 @@ except ImportError:
 
 if PYQT_AVAILABLE:
     from core import config as config_module
+    from core import lock as lock_module
     from core import logging as logging_module
     from core import paths
     from core.amap import PlaceCandidate
     from core.clockin import ClockinPlan, ClockinResult
     from core.diagnostics import CheckResult, DiagnosticsReport
+    from gui import logic
     import gui.main_window as gui_mod
+
+try:
+    from tests import fake_dpapi
+except ImportError:  # 以 tests/ 为顶层目录发现时
+    import fake_dpapi
 
 
 WIDGET_TESTS_ENABLED = PYQT_AVAILABLE and os.environ.get("RUN_QT_WIDGET_TESTS") == "1"
@@ -67,6 +74,8 @@ class MainWindowOfflineTest(unittest.TestCase):
             mock.patch.object(config_module, "CONFIG_PATH", self.config_path),
             mock.patch.object(paths, "LOG_DIR", log_dir),
             mock.patch.object(logging_module, "LOG_DIR", log_dir),
+            mock.patch.object(lock_module, "CHECKIN_LOCK_PATH", os.path.join(log_dir, "checkin.lock")),
+            fake_dpapi.patch_fake_dpapi(),  # 单测不依赖当前进程能否真正调用 DPAPI
             mock.patch.object(QMessageBox, "information", return_value=QMessageBox.Ok),
             mock.patch.object(QMessageBox, "warning", return_value=QMessageBox.Ok),
             mock.patch.object(QMessageBox, "critical", return_value=QMessageBox.Ok),
@@ -105,6 +114,89 @@ class MainWindowOfflineTest(unittest.TestCase):
                     chunks.append(f.read())
         return "\n".join(chunks)
 
+    def test_save_log_records_changed_fields_not_address_or_location(self):
+        self._fill_valid_form()
+        self.assertTrue(self.window.save_form(show_dialog=False)[0])
+        self.window.address_edit.setText("河南省郑州市测试路 2 号")
+        self.assertTrue(self.window.save_form(show_dialog=False)[0])
+        all_log = self._read_all_log_text() + self.window.log_view.toPlainText()
+        self.assertIn("配置已保存", all_log)
+        self.assertIn("address", all_log)
+        self.assertNotIn("测试路", all_log, "详细地址不得写入日志")
+        self.assertNotIn("113.100000,34.200000", all_log, "经纬度不得写入日志")
+        self.assertNotIn("113.1", all_log)
+
+    def _run_dpapi_87_save(self, answer):
+        """模拟默认 dpapi 方案保存时被系统拒绝（错误 87），用户在弹窗中选择 answer。"""
+        real_save = config_module.save_config
+        calls = []
+
+        def save(cfg):
+            calls.append(cfg.get("secret_store"))
+            if cfg.get("secret_store") == "keyfile":
+                return real_save(cfg)
+            return False, "加密 password 失败：CryptProtectData 失败（Win32 错误码 87：系统拒绝），配置未保存"
+
+        self._fill_valid_form(password="Form&87")
+        self.window.address_edit.setText("河南省郑州市测试路 3 号")
+        with mock.patch.object(config_module, "save_config", side_effect=save), \
+                mock.patch.object(QMessageBox, "question", return_value=answer) as question, \
+                mock.patch.object(QMessageBox, "critical") as critical:
+            ok, err = self.window.save_form(show_dialog=True)
+        return ok, err, calls, question, critical
+
+    def test_dpapi_87_offers_explicit_keyfile_switch_and_keeps_form_on_no(self):
+        # 选择「是」：以 keyfile 方案保存成功，密码为密文，表单内容不丢
+        ok, err, calls, question, critical = self._run_dpapi_87_save(QMessageBox.Yes)
+        self.assertTrue(ok, err)
+        self.assertEqual(calls, ["dpapi", "keyfile"], "先按默认方案尝试一次，用户确认后才切换")
+        question.assert_called_once()
+        self.assertIn("keyfile", question.call_args.args[2])
+        critical.assert_not_called()
+        saved = self._read_saved_config()
+        self.assertEqual(saved["secret_store"], "keyfile")
+        self.assertTrue(saved["password"].startswith("keyfile:"))
+        self.assertNotIn("Form&87", json.dumps(saved, ensure_ascii=False))
+        self.assertEqual(self.window.address_edit.text(), "河南省郑州市测试路 3 号")
+        self.assertEqual(self.window.password_edit.text(), "Form&87")
+        self.assertEqual(self.window._config["secret_store"], "keyfile")
+
+    def test_dpapi_87_declining_switch_saves_nothing_and_keeps_form(self):
+        self.assertFalse(os.path.exists(self.config_path))
+        ok, err, calls, question, critical = self._run_dpapi_87_save(QMessageBox.No)
+        self.assertFalse(ok)
+        self.assertIn("错误码 87", err)
+        self.assertEqual(calls, ["dpapi"], "用户拒绝后不得再以 keyfile 保存")
+        critical.assert_called_once()
+        self.assertFalse(os.path.exists(self.config_path), "拒绝切换时不得写出任何配置文件")
+        self.assertEqual(self.window.address_edit.text(), "河南省郑州市测试路 3 号", "表单输入必须保留")
+        self.assertEqual(self.window.password_edit.text(), "Form&87")
+
+    def test_dpapi_87_without_dialog_does_not_switch_store(self):
+        # 打卡前自动保存（show_dialog=False）不能弹窗，也不能切换方案：直接返回错误
+        self._fill_valid_form()
+        err87 = "加密 password 失败：CryptProtectData 失败（Win32 错误码 87），配置未保存"
+        with mock.patch.object(config_module, "save_config", return_value=(False, err87)) as save, \
+                mock.patch.object(QMessageBox, "question") as question:
+            ok, err = self.window.save_form(show_dialog=False)
+        self.assertFalse(ok)
+        self.assertEqual(save.call_count, 1)
+        question.assert_not_called()
+        self.assertNotEqual(save.call_args.args[0].get("secret_store"), "keyfile")
+
+    def test_other_save_errors_do_not_offer_switch(self):
+        self._fill_valid_form()
+        other = "加密 password 失败：CryptProtectData 失败（Win32 错误码 13：系统拒绝加密），配置未保存"
+        with mock.patch.object(config_module, "save_config", return_value=(False, other)), \
+                mock.patch.object(QMessageBox, "question") as question, \
+                mock.patch.object(QMessageBox, "critical"):
+            ok, err = self.window.save_form(show_dialog=True)
+        self.assertFalse(ok)
+        question.assert_not_called()
+        self.assertFalse(logic.is_dpapi_87_error(other))
+        self.assertTrue(logic.is_dpapi_87_error("...（Win32 错误码 87：...）"))
+        self.assertEqual(logic.with_keyfile_store({"a": 1}), {"a": 1, "secret_store": "keyfile"})
+
     # ------------------------------------------------------------------ #
 
     def test_config_save_reload_and_preserve_extra_keys(self):
@@ -124,7 +216,8 @@ class MainWindowOfflineTest(unittest.TestCase):
         self.assertTrue(ok)
 
         saved = self._read_saved_config()
-        self.assertEqual(saved["password"], special_pwd)  # 特殊字符原样保存
+        self.assertTrue(saved["password"].startswith("dpapi:"), "密码必须以 DPAPI 密文落盘，不得明文")
+        self.assertEqual(config_module.load_config_ex()[0]["password"], special_pwd)  # 读取时解密还原
         self.assertEqual(saved["location"], "113.100000,34.200000")
         self.assertEqual(saved["pictureAry"], ["obj1", "obj2", "obj1"])
         self.assertEqual(saved["planId"], "plan-99")
@@ -188,7 +281,8 @@ class MainWindowOfflineTest(unittest.TestCase):
         self.assertEqual(args[1], "1")
         self.assertTrue(self.window.last_clockin_result.success)
         self.assertEqual(self.window.status_label.text(), "打卡成功")
-        self.assertEqual(self._read_saved_config()["password"], "pw123")
+        self.assertTrue(self._read_saved_config()["password"].startswith("dpapi:"))
+        self.assertEqual(config_module.load_config_ex()[0]["password"], "pw123")
         self.assertEqual(self._show_message_title(), "打卡成功")
 
         # 用户取消确认时不发起任务、不调用打卡

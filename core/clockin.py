@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
@@ -19,11 +20,35 @@ from typing import Callable, Optional
 
 import requests
 
-from core.net import request_with_retry
+from core.lock import CheckinLockError, acquire_checkin_lock
+from core.net import make_session, request_with_retry
+
+# 服务端在"今天还没打卡"时返回的 errorMsg；只做精确匹配，避免把其它含"未签到"的错误当成可打卡
+UNSIGN_MESSAGES = ("未签到", "今日未签到")
+
+
+def is_unsign_message(err_msg: str) -> bool:
+    """今日未打卡的正常返回；core/diagnostics.py 共用同一口径。"""
+    return str(err_msg or "").strip() in UNSIGN_MESSAGES
 
 # 原脚本中"被重定向 = 登录失效"的检测基线
 def _is_redirected(resp: requests.Response, expected_url: str) -> bool:
     return resp.url != expected_url
+
+
+def _clone_session(session: requests.Session) -> requests.Session:
+    """
+    把登录态（Cookie）复制到一个独立的 session，供需要按站点改写 Cookie 的旧版链路使用，
+    避免 wfwfid 等 Cookie 污染主 session（主 session 还会被其它链路复用）。
+    """
+    probe = make_session()
+    probe.cookies.update(session.cookies)
+    return probe
+
+
+def _redirected_submit(resp: requests.Response) -> bool:
+    """写请求（POST）之后发生重定向：结果未知，不能当作"登录失效"或失败处理。"""
+    return bool(getattr(resp, "history", None))
 
 
 # --------------------------------------------------------------------------- #
@@ -62,9 +87,24 @@ class ClockinPlan:
 LogFn = Optional[Callable[[str], None]]
 
 
-def _log(fn: LogFn, msg: str) -> None:
-    if fn:
-        fn(msg)
+def _accepts_level(fn: Callable) -> bool:
+    try:
+        return len(inspect.signature(fn).parameters) >= 2
+    except (TypeError, ValueError):
+        return False
+
+
+def _log(fn: LogFn, msg: str, level: str = "INFO") -> None:
+    """写日志；支持 core.logging.log_message(message, level) 这类带级别的回调，其余回调按单参调用。"""
+    if not fn:
+        return
+    if _accepts_level(fn):
+        try:
+            fn(msg, level)
+            return
+        except TypeError:
+            pass  # 回调形参个数不匹配（如 Qt 信号 emit），退回单参调用
+    fn(msg)
 
 
 # --------------------------------------------------------------------------- #
@@ -120,6 +160,23 @@ def judge_submit_response(resp: requests.Response) -> tuple[str, str]:
     return SUBMIT_UNCONFIRMED, f"result={data.get('result')!r} 且没有错误信息"
 
 
+def _submit_summary(raw: str) -> str:
+    """
+    提交响应的日志摘要：只保留判定所需的 result / errorMsg，不把完整响应原文
+    （可能含地址、经纬度、cxid 等字段）写进日志。非 JSON 响应只保留前 80 个字符。
+    """
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return f"非 JSON：{raw[:80]!r}"
+    if not isinstance(data, dict):
+        return f"JSON {type(data).__name__}"
+    parts = [f"result={data.get('result')!r}"]
+    if data.get("errorMsg"):
+        parts.append(f"errorMsg={str(data['errorMsg'])[:200]!r}")
+    return "，".join(parts)
+
+
 def _judge_submit_result(
     resp: requests.Response,
     tag: str,              # 日志前缀："新版" / "旧版1" / "旧版2"
@@ -127,9 +184,16 @@ def _judge_submit_result(
     label: str,            # "上班打卡" 等
     on_log: LogFn = None,
 ) -> ClockinResult:
-    """把提交响应转换成 ClockinResult，并把原始返回写入日志。"""
+    """把提交响应转换成 ClockinResult，并把结构化摘要（非完整原文）写入日志。"""
     raw = resp.text or ""
-    _log(on_log, f"[{tag}] 提交返回（HTTP {resp.status_code}）：{raw[:2000]}")
+    _log(on_log, f"[{tag}] 提交返回（HTTP {resp.status_code}，{len(raw)} 字节）：{_submit_summary(raw)}")
+
+    if _redirected_submit(resp):
+        # POST 之后被重定向（含 302 后 GET 登录页 / 结果页）：服务端是否已处理未知，不能判为失败或登录失效
+        return ClockinResult(
+            False, f"[{tag}] 提交后发生重定向（HTTP {resp.status_code}），无法确认打卡结果，请手动核对今日记录",
+            detail=raw, api_version=api_version, unconfirmed=True,
+        )
 
     verdict, reason = judge_submit_response(resp)
     if verdict == SUBMIT_SUCCESS:
@@ -155,7 +219,7 @@ def _judge_submit_result(
 def fetch_plans(session: requests.Session, on_log: LogFn = None) -> list[ClockinPlan] | None:
     """
     拉取实习计划列表。
-    返回 None 表示登录失效，返回 [] 表示无计划。
+    返回 None 表示登录失效或响应不可解析（已记日志），返回 [] 表示无计划。
     """
     url = "https://sx.chaoxing.com/internship/planUser/myPlanList"
     try:
@@ -168,7 +232,12 @@ def fetch_plans(session: requests.Session, on_log: LogFn = None) -> list[Clockin
         _log(on_log, "[新版] 被重定向，登录已失效")
         return None
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        # HTTP 200 但返回 HTML（登录页 / 风控拦截页 / 维护页）：不能当"无计划"，也不能继续提交
+        _log(on_log, f"[新版] 计划列表返回非 JSON（HTTP {resp.status_code}），可能是登录页、风控或维护页", "WARNING")
+        return None
     if data.get("result") != 0 or not data.get("data"):
         _log(on_log, f"[新版] 无实习计划（{data.get('errorMsg', '未知')}）")
         return []
@@ -311,8 +380,8 @@ def today_clockin_status(
         )
         return st
 
-    if err_msg in ("未签到", "今日未签到") or ("未签到" in err_msg and len(err_msg) <= 8):
-        _log(on_log, "[幂等] 今日尚未打卡（接口正常返回：未签到）")
+    if is_unsign_message(err_msg):
+        _log(on_log, "[幂等] 今日尚未打卡（接口正常返回：未签到）", "WARNING")
         return TodayClockinStatus(ok=True, record=None)
 
     _log(on_log, f"[幂等] 接口返回错误：{err_msg or '未知'}")
@@ -457,15 +526,17 @@ def _new_clockin(
     # requests 表单编码会丢弃值为 None 的键，统一转为空字符串避免参数缺失
     payload = {k: ("" if v is None else v) for k, v in payload.items()}
 
+    # cxid 即学生超星 uid（账号标识），日志里只保留末 4 位
     _log(
         on_log,
         f"[新版] 参数组装（未打卡分支={'今日已有部分记录' if rec else '今日无记录'}）："
-        f"type={clockin_type}, cxid={cxid}, id={clockin_id or '(空)'}, pcmajorid={pcmajorid!r}, "
+        f"type={clockin_type}, cxid=***{str(cxid)[-4:]}, id={clockin_id or '(空)'}, pcmajorid={pcmajorid!r}, "
         f"recruitId={recruit_id}, pcid={pcid}",
     )
     _log(on_log, f"[新版] 提交{status_name}打卡")
     try:
-        resp = request_with_retry(session.post, add_url, data=payload)
+        # 打卡提交是非幂等写请求：超时后绝不自动重试（请求可能已被处理）
+        resp = request_with_retry(session.post, add_url, data=payload, retry_on_timeout=False)
     except requests.exceptions.RequestException as e:
         # POST 已发出但网络异常属于结果未知，绝不回退到旧链路重复提交
         return ClockinResult(
@@ -474,6 +545,11 @@ def _new_clockin(
         )
 
     if _is_redirected(resp, add_url):
+        if _redirected_submit(resp):
+            return ClockinResult(
+                False, "[新版] 提交后发生重定向，无法确认打卡结果，请手动核对今日记录",
+                api_version="new", unconfirmed=True,
+            )
         return ClockinResult(False, "[新版] 登录失效", api_version="new")
 
     return _judge_submit_result(resp, "新版", "new", f"{status_name}打卡", on_log)
@@ -542,10 +618,12 @@ def _old_clockin1(
 
     _log(on_log, "[旧版1] 提交打卡")
     try:
+        # 非幂等写请求：不自动重试
         resp = request_with_retry(
             session.post,
             "https://www.dgsx.chaoxing.com/form/mobile/saveSign",
             data=payload,
+            retry_on_timeout=False,
         )
     except requests.exceptions.RequestException as e:
         return ClockinResult(False, f"[旧版1] 提交请求网络异常，无法确认结果（{e}）", api_version="old1", unconfirmed=True)
@@ -562,12 +640,14 @@ def _old_clockin2(
     config: dict,
     on_log: LogFn = None,
 ) -> ClockinResult:
-    """旧版页面 2 打卡。遍历学校站点查找可打卡的计划。"""
+    """旧版页面 2 打卡。遍历学校站点查找可打卡的计划。
+    站点遍历与提交都走克隆 session：wfwfid Cookie 只写入克隆，不污染主 session。"""
 
+    probe = _clone_session(session)
     _log(on_log, "[旧版2] 获取用户站点...")
     try:
         resp = request_with_retry(
-            session.get,
+            probe.get,
             "https://i.chaoxing.com/base/cacheUserOrg",
         )
         sites = resp.json().get("site", [])
@@ -576,11 +656,11 @@ def _old_clockin2(
 
     for site in sites:
         fid = str(site.get("fid", ""))
-        session.cookies.set("wfwfid", fid)
+        probe.cookies.set("wfwfid", fid)
 
         try:
             resp = request_with_retry(
-                session.get,
+                probe.get,
                 "https://www.dgsx.chaoxing.com/mobile/clockin/show",
             )
         except requests.exceptions.RequestException:
@@ -654,10 +734,12 @@ def _old_clockin2(
 
         _log(on_log, f"[旧版2] 提交打卡（站点 fid={fid}）")
         try:
+            # 非幂等写请求：不自动重试
             resp = request_with_retry(
-                session.post,
+                probe.post,
                 "https://www.dgsx.chaoxing.com/mobile/clockin/addclockin2",
                 data=payload,
+                retry_on_timeout=False,
             )
         except requests.exceptions.RequestException as e:
             return ClockinResult(False, f"[旧版2] 提交请求网络异常，无法确认结果（{e}）", api_version="old2", unconfirmed=True)
@@ -670,6 +752,11 @@ def _old_clockin2(
 # --------------------------------------------------------------------------- #
 # 编排入口
 # --------------------------------------------------------------------------- #
+def _legacy_fallback_enabled(config: dict) -> bool:
+    """是否允许新版失败后回退旧版 1/2 链路。默认关闭；只认 JSON true 或字符串 "1"/"true"/"yes"/"on"。"""
+    return str(config.get("legacy_fallback", False)).strip().lower() in ("1", "true", "yes", "on")
+
+
 def clockin_main(
     session: requests.Session,
     clockin_type: str,          # "0"=上班, "1"=下班
@@ -677,9 +764,8 @@ def clockin_main(
     on_log: LogFn = None,
 ) -> ClockinResult:
     """
-    打卡主流程：拉计划 → 解析目标 → 幂等检查 → 新版 → 旧版1 → 旧版2。
+    打卡主流程：拉计划 → 解析目标 → 【加锁】幂等检查 → 新版 → （可选，默认关闭）旧版1 → 旧版2。
     """
-
     # 1. 拉取计划列表
     plans = fetch_plans(session, on_log)
     if plans is None:
@@ -692,7 +778,25 @@ def clockin_main(
     if plan is None:
         return ClockinResult(False, "无法确定目标计划，请在配置中指定 planId")
 
-    # 3. 幂等检查（D4）：上班打过只拦上班、下班打过只拦下班；未签到属于正常可打状态
+    # 3. 幂等检查与提交必须在同一把锁内完成：
+    #    GUI 手动打卡与任务计划静默打卡是两个进程，若都先读到"未打卡"再各自提交，就会重复打卡。
+    try:
+        with acquire_checkin_lock(on_log=on_log):
+            return _clockin_locked(session, plan, clockin_type, config, on_log)
+    except CheckinLockError as exc:
+        _log(on_log, f"[锁] {exc}", "WARNING")
+        return ClockinResult(False, str(exc))
+
+
+def _clockin_locked(
+    session: requests.Session,
+    plan: ClockinPlan,
+    clockin_type: str,
+    config: dict,
+    on_log: LogFn,
+) -> ClockinResult:
+    """持有打卡锁期间执行：幂等检查 → 提交链。"""
+    # 幂等检查（D4）：上班打过只拦上班、下班打过只拦下班；未签到属于正常可打状态
     today_status = today_clockin_status(session, plan.plan_id, on_log)
     if not today_status.ok:
         if "登录失效" in today_status.error_msg:
@@ -716,6 +820,12 @@ def clockin_main(
     if result.detail:
         details.append(f"[新版原始返回] {result.detail[:2000]}")
     if result.success or result.already_done or result.unconfirmed or result.no_fallback or "登录失效" in result.message:
+        return result
+
+    # 旧版回退默认关闭：旧版 1 使用页面抓取的地址而非用户配置地址，旧版 2 会遍历站点并改写 cookie，
+    # 在新版业务失败后盲目回退可能以错误地址 / 错误站点写入真实考勤。
+    if not _legacy_fallback_enabled(config):
+        _log(on_log, f"[回退] 新版未成功（{result.message}），legacy_fallback 未开启，不再尝试旧版链路")
         return result
 
     _log(on_log, f"[回退] 新版未成功（{result.message}），尝试旧版页面1")

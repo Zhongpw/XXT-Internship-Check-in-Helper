@@ -11,6 +11,8 @@ import json
 import os
 from typing import Any, Callable
 
+import requests
+
 from core import config as config_module
 from core.amap import search_location as amap_search_location
 from core.auth import login as default_login
@@ -20,18 +22,15 @@ from core.clockin import (
     clockin_main as default_clockin_main,
     fetch_plans as default_fetch_plans,
 )
-from core.net import USER_AGENT
+from core.config import normalize_location
+from core.net import post_file_no_retry
+# 脱敏实现已下沉到 core/redact.py，这里保留同名引用供 MainWindow 继续使用 logic.redact_secret
+from core.redact import redact_secret
 
 IMAGE_UPLOAD_URL = "https://sx.chaoxing.com/internship/usts/file"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 
 LogFn = Callable[[str], None]
-
-
-def redact_secret(text: str, secret: str) -> str:
-    """把异常或接口错误信息里可能夹带的明文密码替换为 ***。"""
-    text = str(text or "")
-    return text.replace(secret, "***") if secret else text
 
 
 def parse_picture_ids(text_or_list: Any) -> list[str]:
@@ -52,19 +51,8 @@ def parse_picture_ids(text_or_list: Any) -> list[str]:
     return [part.strip() for part in text.replace("，", ",").split(",") if part.strip()]
 
 
-def normalize_location(location_text: str) -> str:
-    """校验“经度,纬度”并规范化为六位小数的 'lng,lat'。"""
-    text = str(location_text or "").strip().replace("，", ",")
-    parts = text.split(",")
-    if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
-        raise ValueError("经纬度格式应为：经度,纬度（例如 113.733731,34.777027）")
-    try:
-        lng, lat = float(parts[0]), float(parts[1])
-    except ValueError as exc:
-        raise ValueError("经纬度必须是数字（经度,纬度）") from exc
-    if not (-180 <= lng <= 180 and -90 <= lat <= 90):
-        raise ValueError("经纬度超出有效范围（经度 -180~180，纬度 -90~90）")
-    return f"{lng:.6f},{lat:.6f}"
+# normalize_location 已下沉到 core/config.py，静默模式与 GUI 共用同一实现；
+# 这里通过顶部 from core.config import normalize_location 保留 logic.normalize_location 名称。
 
 
 def build_form_config(base_config: dict[str, Any], form_values: dict[str, Any]) -> dict[str, Any]:
@@ -98,6 +86,26 @@ def build_form_config(base_config: dict[str, Any], form_values: dict[str, Any]) 
     cfg.setdefault("schoolid", "")
     cfg.setdefault("amap_key", "")
     return cfg
+
+
+DPAPI_87_SWITCH_TITLE = "当前系统无法使用 DPAPI 加密"
+DPAPI_87_SWITCH_TEXT = (
+    "保存失败：这台电脑拒绝了本程序的 DPAPI 调用（Windows 错误码 87），密码无法以 dpapi 方案加密保存。\n\n"
+    "是否改用 keyfile 方案（在 %LOCALAPPDATA%\\XXT-CheckinHelper\\secret.key 生成随机密钥加密保存）？\n"
+    "· 密码仍以密文落盘，不会以明文保存\n"
+    "· 密钥文件与你的 Windows 账户绑定，请勿删除或分享\n"
+    "· 选择「否」则不保存，表单中填写的内容会保留"
+)
+
+
+def is_dpapi_87_error(message: str) -> bool:
+    """保存错误是否为本机 DPAPI 被拒绝（错误 87）；只有这种情况才允许在界面上显式询问是否切换方案。"""
+    return "错误码 87" in str(message or "")
+
+
+def with_keyfile_store(cfg: dict[str, Any]) -> dict[str, Any]:
+    """返回 secret_store=keyfile 的副本，不修改入参。"""
+    return dict(cfg) | {"secret_store": "keyfile"}
 
 
 # --------------------------------------------------------------------------- #
@@ -176,13 +184,11 @@ def run_upload_picture_job(
     if not auth.ok or auth.session is None:
         raise RuntimeError(f"登录失败：{auth.error_msg}")
     log("正在上传图片…")
-    with open(filepath, "rb") as f:
-        res = auth.session.post(
-            IMAGE_UPLOAD_URL,
-            headers={"User-Agent": USER_AGENT},
-            files={"file": f},
-            timeout=(5, 30),
-        )
+    # 走 core/net.py 统一封装：上传为写操作，超时不自动重试
+    try:
+        res = post_file_no_retry(auth.session, IMAGE_UPLOAD_URL, filepath)
+    except requests.exceptions.RequestException as exc:
+        raise RuntimeError(f"上传请求网络异常（{type(exc).__name__}），请手动核对图片列表后再试") from exc
     if res.url != IMAGE_UPLOAD_URL:
         raise RuntimeError("上传被重定向，登录状态可能已失效")
     data = res.json()

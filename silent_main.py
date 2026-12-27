@@ -22,12 +22,22 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.paths import BASE_DIR, check_writable, ensure_dirs
-from core.config import load_config, validate_config
+from core.config import load_config_ex, normalize_location, validate_config
 from core.auth import login
 from core.clockin import clockin_main
 from core.logging import log_message
+from core.redact import redact_secret
 
 LAST_ERROR_PATH = os.path.join(BASE_DIR, "logs", "last_error.txt")
+
+
+def _fail(msg: str, password: str, exit_code: int) -> int:
+    """失败统一出口：先用当前密码脱敏，再写日志 / last_error.txt / 弹窗。"""
+    msg = redact_secret(msg, password)
+    log_message(msg, "ERROR")
+    _write_last_error(msg)
+    _notify_failure(msg)
+    return exit_code
 
 
 def _notify_failure(msg: str) -> None:
@@ -53,7 +63,26 @@ def _write_last_error(msg: str) -> None:
         pass
 
 
-def main():
+def main() -> int:
+    """入口：任何未预期异常都要留痕（日志 / last_error.txt / 弹窗）并以非零退出码结束，不能静默消失。"""
+    try:
+        return _main()
+    except Exception as exc:  # noqa: BLE001 —— 静默模式最后的兜底
+        try:
+            secret = str(load_config_ex()[0].get("password") or "")
+        except Exception:  # noqa: BLE001
+            secret = ""
+        msg = redact_secret(f"程序异常退出：{type(exc).__name__}: {exc}", secret)
+        try:
+            log_message(msg, "ERROR")
+        except Exception:  # noqa: BLE001
+            pass
+        _write_last_error(msg)
+        _notify_failure(msg)
+        return 1
+
+
+def _main() -> int:
     parser = argparse.ArgumentParser(description="学习通实习打卡 — 静默模式")
     parser.add_argument("--type", choices=["0", "1"], default="0",
                         help="0=上班打卡, 1=下班打卡")
@@ -70,15 +99,19 @@ def main():
         print(f"[silent] {err}", file=sys.stderr)
         return 2
 
-    # 2. 加载 + 校验配置
-    config = load_config()
+    # 2. 加载 + 校验配置（配置损坏 / 密文无法解密时 load_config_ex 给出可读错误）
+    config, config_error = load_config_ex()
+    secret = str(config.get("password") or "")
+    if config_error:
+        return _fail(config_error, secret, 2)
     missing = validate_config(config)
     if missing:
-        msg = f"配置缺失：{', '.join(missing)}，请在「打卡助手.exe」中填写"
-        log_message(msg, "ERROR")
-        _write_last_error(msg)
-        _notify_failure(msg)
-        return 2
+        return _fail(f"配置缺失：{', '.join(missing)}，请在「打卡助手.exe」中填写", secret, 2)
+    # 经纬度格式与 GUI 共用同一校验：不合法直接拦截，不发出任何请求
+    try:
+        normalize_location(config["location"])
+    except ValueError as exc:
+        return _fail(f"配置中的经纬度不合法：{exc}，请在「打卡助手.exe」中修正", secret, 2)
 
     clockin_type = args.type
 
@@ -86,11 +119,7 @@ def main():
     log_message(f"静默模式启动，type={'上班' if clockin_type == '0' else '下班'}")
     auth = login(config["username"], config["password"], config.get("schoolid", ""))
     if not auth.ok:
-        msg = f"登录失败：{auth.error_msg}"
-        log_message(msg, "ERROR")
-        _write_last_error(msg)
-        _notify_failure(msg)
-        return 3
+        return _fail(f"登录失败：{auth.error_msg}", secret, 3)
     session = auth.session  # login() 返回的 session 已携带认证 cookie
 
     log_message("登录成功")
@@ -108,24 +137,16 @@ def main():
     result = clockin_main(session, clockin_type, config, on_log=log_message)
 
     if result.already_done:
-        log_message(f"今日已打卡，无需重复提交：{result.message}")
+        log_message(redact_secret(f"今日已打卡，无需重复提交：{result.message}", secret))
         return 0
     elif result.success:
-        log_message(f"打卡成功（{result.api_version}）: {result.message}")
+        log_message(redact_secret(f"打卡成功（{result.api_version}）: {result.message}", secret))
         return 0
     elif result.unconfirmed:
         # 请求已发出但无法确认成败：同样通知用户，但措辞区分于"确认失败"
-        msg = f"{result.message}。服务器返回的内容已写入日志"
-        log_message(msg, "ERROR")
-        _write_last_error(msg)
-        _notify_failure(msg)
-        return 1
+        return _fail(f"{result.message}。服务器返回的内容已写入日志", secret, 1)
     else:
-        msg = f"打卡失败：{result.message}"
-        log_message(msg, "ERROR")
-        _write_last_error(msg)
-        _notify_failure(msg)
-        return 1
+        return _fail(f"打卡失败：{result.message}", secret, 1)
 
 
 if __name__ == "__main__":

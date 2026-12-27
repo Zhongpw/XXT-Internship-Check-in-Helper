@@ -2,7 +2,8 @@
 登录模块：创建认证 session。
 
 对应原脚本 clockin_main() 中的：
-    session.post('https://passport2.chaoxing.com/api/login?...').json()
+    session.post('https://passport2.chaoxing.com/api/login?name=...&pwd=...')
+现改为 params= 交给 requests 做 URL 编码，不再手工拼接查询串。
 """
 from __future__ import annotations
 
@@ -29,14 +30,16 @@ def login(username: str, password: str, schoolid: str = "") -> AuthResult:
     网络异常时返回 error_msg，不抛出。
     """
     session = make_session()
-    params = f"name={username}&pwd={password}&schoolid={schoolid}&verify=0"
-    url = f"{LOGIN_URL}?{params}"
+    # 用 params 交给 requests 编码：含 & + = # % 等字符的密码不会再截断查询串
+    params = {"name": username, "pwd": password, "schoolid": schoolid, "verify": "0"}
 
     try:
-        resp = request_with_retry(session.post, url)
+        resp = request_with_retry(session.post, LOGIN_URL, params=params)
         data = resp.json()
     except requests.exceptions.RequestException as e:
-        return AuthResult(False, error_msg=f"登录请求失败：{e}")
+        # requests 的异常文本会带完整请求 URL（含 pwd=），不能原样返回；
+        # 只保留异常类型名，调用方写入日志 / 弹窗前还需经 redact_secret 脱敏
+        return AuthResult(False, error_msg=f"登录请求失败：{type(e).__name__}")
     except ValueError:
         return AuthResult(False, error_msg="登录响应不是有效 JSON")
 

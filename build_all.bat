@@ -32,6 +32,23 @@ if errorlevel 1 (
 echo        完成 → dist\打卡助手.exe
 echo.
 
+echo [配置] 初始化 dist\config\（不含任何真实凭据）...
+if not exist dist\config mkdir dist\config
+copy /y config\config.example.json dist\config\ >nul
+if exist dist\config\config.json (
+    echo        dist\config\config.json 已存在，保留不覆盖
+) else (
+    rem 生成"全空字段"的默认配置：GUI 可直接填写；后台 exe 会提示"配置缺失"而不会误用占位文字去登录
+    python -c "import json,sys;sys.path.insert(0,'.');from core.config import DEFAULT_CONFIG;json.dump(DEFAULT_CONFIG,open(r'dist\config\config.json','w',encoding='utf-8'),ensure_ascii=False,indent=2)"
+    if errorlevel 1 (
+        echo        [警告] 默认配置生成失败，请手动复制 config\config.example.json 为 dist\config\config.json 并清空各字段
+    ) else (
+        echo        已生成 dist\config\config.json（字段为空，secret_store=dpapi；DPAPI 不可用时 GUI 保存会询问是否切换 keyfile）
+    )
+)
+
+echo.
+
 echo ============================================
 echo   构建完成！发布包内容（dist\ 目录）：
 echo ============================================

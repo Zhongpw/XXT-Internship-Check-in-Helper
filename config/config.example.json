@@ -8,5 +8,7 @@
   "pictureAry": [],
   "planId": "",
   "amap_key": "",
-  "clockin_type_default": "0"
+  "clockin_type_default": "0",
+  "legacy_fallback": false,
+  "secret_store": "dpapi"
 }

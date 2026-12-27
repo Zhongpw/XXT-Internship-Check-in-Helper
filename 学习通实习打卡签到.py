@@ -17,16 +17,17 @@ import requests
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core.paths import CONFIG_PATH
 from core.config import load_config, validate_config
-from core.net import make_session, USER_AGENT
+from core.net import make_session, post_file_no_retry
 from core.auth import login
 from core.clockin import clockin_main, fetch_plans, resolve_target_plan
+from core.redact import redact_secret
 
 config = load_config()
 
 
 def cli_log(msg: str) -> None:
-    """CLI 日志：打印到控制台。"""
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}")
+    """CLI 日志：打印到控制台，先用当前密码脱敏。"""
+    print(f"[{time.strftime('%H:%M:%S')}] {redact_secret(msg, str(config.get('password') or ''))}")
 
 
 def cli_clockin():
@@ -38,7 +39,7 @@ def cli_clockin():
 
     auth = login(config["username"], config["password"], config.get("schoolid", ""))
     if not auth.ok:
-        print(f"登录失败：{auth.error_msg}")
+        cli_log(f"登录失败：{auth.error_msg}")
         return
     session = auth.session  # login() 返回的 session 已携带认证 cookie
 
@@ -89,7 +90,7 @@ def upload_img():
 
     resp = login(config["username"], config["password"], config.get("schoolid", ""))
     if not resp.ok:
-        print(f"登录失败：{resp.error_msg}")
+        cli_log(f"登录失败：{resp.error_msg}")
         time.sleep(2)
         return
 
@@ -105,9 +106,13 @@ def upload_img():
         print("不是图片文件，请重新选择")
 
     upload_url = "https://sx.chaoxing.com/internship/usts/file"
-    with open(filepath, "rb") as f:
-        res = session.post(upload_url, headers={"User-Agent": USER_AGENT},
-                           files={"file": f}, timeout=(5, 30))
+    try:
+        # 走 core/net.py 统一封装：上传为写操作，超时不自动重试
+        res = post_file_no_retry(session, upload_url, filepath)
+    except requests.exceptions.RequestException as exc:
+        print(f"上传请求网络异常（{type(exc).__name__}），请核对图片列表后再试")
+        time.sleep(2)
+        return
     if res.url == upload_url:
         data = res.json()
         if data.get("result") == 0:
