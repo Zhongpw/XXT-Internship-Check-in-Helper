@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import unittest
+import urllib.parse
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -25,10 +26,20 @@ from core.clockin import (
     SUBMIT_FAILED,
     clockin_main,
     judge_submit_response,
+    parse_clockin_page,
     today_clockin_status,
 )
 
 REAL_400_BODY = {"result": 0, "error": "Bad Request", "status": 400, "errorMsg": "无权限"}
+
+
+def _query(url):
+    """取 URL 的查询串（不含 ?）。"""
+    return urllib.parse.urlsplit(url).query
+
+
+def _parse_query(url):
+    return {k: v[0] for k, v in urllib.parse.parse_qs(_query(url), keep_blank_values=True).items()}
 
 # 虚构测试夹具（仅保留真实响应的字段结构，所有 ID/坐标/时间均为虚构值）
 SIGNED_RECORD = {
@@ -60,6 +71,7 @@ class RoutingSession:
         self.post_items = list(post_items)
         self.gets, self.posts = [], []
         self.user_uid = "123456789"
+        self.clockin_page = CLOCKIN_PAGE  # 默认返回正常打卡页面（虚构 salt / addrId）
 
     def get(self, url, **kw):
         self.gets.append(url)
@@ -86,6 +98,9 @@ class RoutingSession:
             return FakeResp(url, text="您还没有被分配实习计划。")
         if "cacheUserOrg" in url:
             return FakeResp(url, data={"site": []})
+        if "clockin-user/app/stu-clockin/" in url:
+            # 打卡页面：内联 salt / addrId（虚构值），新版提交必需；测试可替换 s.clockin_page 模拟异常页面
+            return FakeResp(url, text=self.clockin_page)
         raise AssertionError("未预期的 GET: " + url)
 
     def post(self, url, data=None, **kw):
@@ -148,6 +163,21 @@ class LegacyRoutingSession(RoutingSession):
 
 
 CFG = {"address": "测试地址", "location": "113.264,23.129", "remark": ""}
+
+# 打卡页面夹具（虚构值）：字段结构照抄真实页面内联的 Vue 数据对象；打卡地点离 CFG 坐标约 1.3 公里（< 2000 米）
+CLOCKIN_PAGE = """
+<script>
+var stuClockin = new Vue({ el: '#stu-clockin', data() { return {
+  mustInRangeSign: false,
+  addrId: 9001,
+  currentFaceId: '', mockData: '',
+  salt: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  location: "113.274,23.138",
+  workAddress: "\\u6D4B\\u8BD5\\u5E02",
+  dbRecruitAddressList: [{"id":9001,"fid":100,"signOutLocation":"113.274,23.138","signOutAddress":"\\u6D4B\\u8BD5\\u5730\\u5740","recruitId":2000001,"formUserId":0,"workStart":"07:20","myData":true,"workEnd":"23:59","address":"\\u6D4B\\u8BD5\\u5730\\u5740","location":"113.274,23.138","offset":0,"pcid":0,"pcmajorid":0,"updatestatus":2,"isworktime":0,"scheduleType":0,"createdUser":123456789}],
+}}}})
+</script>
+"""
 
 
 class ProbeSession:
@@ -236,7 +266,9 @@ class ClockinIdempotencyAnd400Test(unittest.TestCase):
         self.assertTrue(result.success, f"未签到不应再本地中止：{result.message}")
         self.assertEqual(len(s.posts), 1)
         post_url, body = s.posts[0]
-        self.assertTrue(post_url.endswith("/addclockinOnceInDay/123456789"), post_url)
+        # 提交 URL = 接口路径（以 cxid 结尾）+ 查询参数（salt 等）
+        self.assertTrue(urllib.parse.urlsplit(post_url).path.endswith("/addclockinOnceInDay/123456789"), post_url)
+        self.assertIn("salt=", _query(post_url))
         self.assertEqual(body["id"], "")
         self.assertEqual(str(body["recruitId"]), "2000001")
         self.assertEqual(str(body["pcid"]), "30001")
@@ -381,6 +413,191 @@ class ClockinIdempotencyAnd400Test(unittest.TestCase):
                 self.assertTrue(result.unconfirmed)
                 self.assertIn("重定向", result.message)
                 self.assertEqual(result.api_version, page)
+
+
+# ---------------- 新版提交：salt / addrId 查询参数（抓包对照后的修复） ---------------- #
+FAKE_SALT = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+UNSIGN_BODY = {"result": 1, "errorMsg": "未签到", "data": None}
+MAIN_OK = {"result": 0, "data": {"id": 700000009, "status": 1, "offduty": 0, "statusName": "上班"}}
+
+
+class NewClockinSaltQueryTest(unittest.TestCase):
+    def _no_legacy(self, s):
+        self.assertFalse(any("signIndex" in u or "cacheUserOrg" in u for u in s.gets), "新版链路中止时不得回退旧版")
+
+    def test_submit_matches_official_request_shape(self):
+        logs = []
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        result = clockin_main(s, "0", CFG, logs.append)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(len(s.posts), 1, "备注和图片都为空时只发一次提交")
+        url, body = s.posts[0]
+        q = _parse_query(url)
+        self.assertEqual(set(q), {"salt", "inir", "geolocation", "changeLocation", "addrId"})
+        self.assertEqual(q["salt"], FAKE_SALT)
+        self.assertEqual(q["inir"], "0", "配置坐标距打卡地点约 1.4 公里，在 2000 米范围内")
+        self.assertEqual(q["geolocation"], CFG["location"])
+        self.assertEqual(q["changeLocation"], "")
+        self.assertEqual(q["addrId"], "9001")
+        # 表单：geolocation / changeLocation 只在查询串，空备注不发送；补齐官方字段
+        for key in ("geolocation", "changeLocation", "remark"):
+            self.assertNotIn(key, body)
+        self.assertEqual(body["isOnTimeSign"], 0)
+        self.assertEqual(body["cfaid"], "")
+        self.assertEqual(body["mockData"], "")
+        self.assertEqual(body["workStart"], "07:20")
+        self.assertEqual(body["workEnd"], "23:59")
+        self.assertEqual(body["shouldSignAddress"], "测试市")
+        self.assertIsInstance(body["offset"], int)
+        self.assertTrue(1000 < body["offset"] < 2000, body["offset"])
+        self.assertNotIn(None, body.values())
+        # 日志：salt 只以掩码出现，坐标不落日志
+        text = "\n".join(logs)
+        self.assertNotIn(FAKE_SALT, text)
+        self.assertIn(FAKE_SALT[:6] + "…", text)
+        self.assertNotIn(CFG["location"], text)
+        self.assertIn("Cookie 名称：", text)
+
+    def test_out_of_range_sets_inir_1_and_integer_offset(self):
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        s.clockin_page = CLOCKIN_PAGE.replace("113.274,23.138", "113.100,34.200")  # 打卡地点改到 1000 公里外
+        result = clockin_main(s, "0", CFG)
+        self.assertTrue(result.success, result.message)
+        q = _parse_query(s.posts[0][0])
+        self.assertEqual(q["inir"], "1")
+        offset = s.posts[0][1]["offset"]
+        self.assertIsInstance(offset, int)
+        self.assertGreater(offset, 2000)
+
+    def test_unparsable_config_location_sends_zero_offset_not_nan(self):
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        result = clockin_main(s, "0", CFG | {"location": "无效坐标"})
+        self.assertTrue(result.success, result.message)
+        body = s.posts[0][1]
+        self.assertEqual(body["offset"], 0)
+        self.assertNotIn("NaN", str(body))
+        self.assertEqual(_parse_query(s.posts[0][0])["inir"], "0")
+
+    def test_missing_salt_aborts_without_post_and_masks_log(self):
+        logs = []
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        s.clockin_page = "<html><script>var stuClockin = new Vue({ data() { return { addrId: 9001 } } })</script></html>"
+        result = clockin_main(s, "0", CFG, logs.append)
+        self.assertFalse(result.success)
+        self.assertTrue(result.no_fallback)
+        self.assertIn("salt", result.message)
+        self.assertEqual(s.posts, [], "缺少 salt 时绝不能提交")
+        self._no_legacy(s)
+        self.assertTrue(any("缺少提交参数" in line and "salt=无" in line for line in logs), logs)
+
+    def test_missing_addr_id_aborts_without_post(self):
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        s.clockin_page = CLOCKIN_PAGE.replace("addrId: 9001", "")
+        result = clockin_main(s, "0", CFG)
+        self.assertFalse(result.success)
+        self.assertTrue(result.no_fallback)
+        self.assertEqual(s.posts, [])
+        self._no_legacy(s)
+
+    def test_page_network_error_aborts_without_post(self):
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        orig_get = s.get
+
+        def flaky_get(url, **kw):
+            if "stu-clockin" in url:
+                raise requests.exceptions.Timeout("read timed out")
+            return orig_get(url, **kw)
+
+        s.get = flaky_get
+        with mock.patch("core.net.time.sleep", lambda _s: None):
+            result = clockin_main(s, "0", CFG)
+        self.assertFalse(result.success)
+        self.assertTrue(result.no_fallback)
+        self.assertIn("读取打卡页面失败", result.message)
+        self.assertIn("Timeout", result.message)
+        self.assertEqual(s.posts, [])
+        self._no_legacy(s)
+
+    def test_page_http_error_aborts_without_post(self):
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        orig_get = s.get
+
+        def get_500(url, **kw):
+            if "stu-clockin" in url:
+                return FakeResp(url, status_code=500, text="server error")
+            return orig_get(url, **kw)
+
+        s.get = get_500
+        result = clockin_main(s, "0", CFG)
+        self.assertFalse(result.success)
+        self.assertIn("HTTP 500", result.message)
+        self.assertEqual(s.posts, [])
+
+    def test_remark_and_images_sent_in_separate_request_after_success(self):
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK, {"result": 0, "data": None}])
+        cfg = CFG | {"remark": "外出办事", "pictureAry": [{"objectid": "obj-1"}]}
+        result = clockin_main(s, "0", cfg)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(len(s.posts), 2)
+        main_url, main_body = s.posts[0]
+        remark_url, remark_body = s.posts[1]
+        self.assertNotIn("remark", main_body)
+        self.assertEqual(json.loads(main_body["images"]), [{"objectid": "obj-1"}])
+        self.assertTrue(remark_url.endswith("/stu/addclockinOnceInDay-remark"), remark_url)
+        self.assertNotIn("?", remark_url)
+        self.assertEqual(remark_body["remark"], "外出办事")
+        self.assertEqual(str(remark_body["id"]), "700000009")  # 优先使用打卡响应返回的记录 id
+        self.assertEqual(str(remark_body["type"]), "0")
+        self.assertEqual(str(remark_body["recruitId"]), "2000001")
+
+    def test_remark_failure_keeps_clockin_success(self):
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK, requests.exceptions.Timeout("read timed out")])
+        with mock.patch("core.net.time.sleep", lambda _s: None):
+            result = clockin_main(s, "0", CFG | {"remark": "外出办事"})
+        self.assertTrue(result.success, result.message)
+        self.assertFalse(result.unconfirmed)
+        self.assertIn("备注/图片未提交成功", result.message)
+        self.assertIn("Timeout", result.message)
+        self.assertEqual(len(s.posts), 2, "备注请求超时后不重试")
+
+    def test_remark_business_failure_keeps_clockin_success(self):
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK, {"result": 1, "errorMsg": "模拟备注失败"}])
+        result = clockin_main(s, "0", CFG | {"remark": "外出办事"})
+        self.assertTrue(result.success, result.message)
+        self.assertIn("模拟备注失败", result.message)
+
+    def test_failed_clockin_never_sends_remark(self):
+        s = RoutingSession(UNSIGN_BODY, [REAL_400_BODY | {"_status": 400}])
+        result = clockin_main(s, "0", CFG | {"remark": "外出办事"})
+        self.assertFalse(result.success)
+        self.assertEqual(len(s.posts), 1)
+
+
+class ParseClockinPageTest(unittest.TestCase):
+    def test_parses_inline_data_and_decodes_unicode_escapes(self):
+        page = parse_clockin_page(CLOCKIN_PAGE)
+        self.assertEqual(page["salt"], FAKE_SALT)
+        self.assertEqual(page["addr_id"], "9001")
+        self.assertEqual(page["work_start"], "07:20")
+        self.assertEqual(page["work_end"], "23:59")
+        self.assertEqual(page["sign_location"], "113.274,23.138")
+        self.assertEqual(page["work_address"], "测试市")
+
+    def test_empty_or_unrelated_html_returns_blanks_without_raising(self):
+        for html in ("", None, "<html>login</html>", "salt: 12345"):
+            page = parse_clockin_page(html)  # type: ignore[arg-type]
+            self.assertEqual(page, {"salt": "", "addr_id": "", "work_start": "", "work_end": "",
+                                    "sign_location": "", "work_address": ""}, html)
+
+    def test_addr_id_zero_is_accepted(self):
+        page = parse_clockin_page("var stuClockin = { addrId: 0, salt: 'abcdef0123456789abcdef' };")
+        self.assertEqual(page["addr_id"], "0")
+        self.assertEqual(page["salt"], "abcdef0123456789abcdef")
+
+    def test_haversine_matches_one_hundredth_degree(self):
+        from core.clockin import _haversine_m
+        self.assertTrue(1100 < _haversine_m(0.0, 0.0, 0.0, 0.01) < 1125)
+        self.assertEqual(_haversine_m(113.0, 23.0, 113.0, 23.0), 0.0)
 
 
 if __name__ == "__main__":

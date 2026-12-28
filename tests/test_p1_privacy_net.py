@@ -206,6 +206,31 @@ class SubmitLogPrivacyTest(unittest.TestCase):
         self.assertEqual(clockin._submit_summary("<html>login</html>"), "非 JSON：'<html>login</html>'")
         self.assertEqual(clockin._submit_summary("[1]"), "JSON list")
 
+    def test_submit_summary_includes_server_error_and_status_fields(self):
+        # 真实 HTTP 400 响应：{"result":0,"error":"Bad Request","status":400,"errorMsg":"无权限"}
+        body = {"result": 0, "error": "Bad Request", "status": 400, "errorMsg": "无权限", "data": {"address": "不应出现"}}
+        summary = clockin._submit_summary(json.dumps(body, ensure_ascii=False))
+        self.assertEqual(summary, "result=0，errorMsg='无权限'，error='Bad Request'，status=400")
+
+    def test_submit_diagnostics_mask_path_id_and_sensitive_fields(self):
+        url = "https://sx.chaoxing.com/internship/clockin-user/stu/addclockinOnceInDay/123456789"
+        self.assertEqual(clockin._mask_path_id(url), "https://sx.chaoxing.com/internship/clockin-user/stu/addclockinOnceInDay/***6789")
+        self.assertEqual(clockin._mask_path_id("https://sx.chaoxing.com/internship/clockin-user/stu/addclockinOnceInDay/12"),
+                         "https://sx.chaoxing.com/internship/clockin-user/stu/addclockinOnceInDay/***")
+        summary = clockin._payload_summary({
+            "id": "", "type": "0", "recruitId": "2000001", "pcmajorid": "", "allowOffset": 2000,
+            "address": "福建省泉州市某街道某小区 1 号", "geolocation": "118.370000,24.983000", "remark": "", "images": "",
+        })
+        self.assertIn("id=空", summary)
+        self.assertIn("pcmajorid=空", summary)
+        self.assertIn("type='0'", summary)
+        self.assertIn("allowOffset=2000", summary)
+        self.assertIn("address=<len=16>", summary)
+        self.assertIn("geolocation=<len=20>", summary)
+        self.assertIn("remark=空", summary)
+        self.assertNotIn("118.370000", summary)
+        self.assertNotIn("泉州市", summary)
+
     def test_clockin_logs_never_contain_address_location_or_full_uid(self):
         logs = []
         s = RoutingSession({"result": 1, "errorMsg": "未签到", "data": None}, [{"result": 0}])
@@ -213,6 +238,11 @@ class SubmitLogPrivacyTest(unittest.TestCase):
         self.assertTrue(result.success)
         text = "\n".join(logs)
         self.assertIn("提交返回", text)
+        # 可观测性：提交目标路径（cxid 掩码）、字段摘要（敏感字段只记长度）、Cookie 名称
+        self.assertIn("POST https://sx.chaoxing.com/internship/clockin-user/stu/addclockinOnceInDay/***6789", text)
+        self.assertIn("isontimesign=False", text)
+        self.assertIn("address=<len=", text)
+        self.assertIn("Cookie 名称：", text)
         self.assertNotIn(self.CFG["address"], text)
         self.assertNotIn(self.CFG["location"], text)
         self.assertNotIn(s.user_uid, text, "cxid（学生 uid）只能以掩码出现")

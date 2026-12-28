@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import re
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -178,7 +180,44 @@ def _submit_summary(raw: str) -> str:
     parts = [f"result={data.get('result')!r}"]
     if data.get("errorMsg"):
         parts.append(f"errorMsg={str(data['errorMsg'])[:200]!r}")
+    # 服务端异常处理器常见的附加字段（error / status），不含个人信息，保留以便定位是哪一层拒绝
+    if data.get("error"):
+        parts.append(f"error={str(data['error'])[:60]!r}")
+    if data.get("status") is not None:
+        parts.append(f"status={data.get('status')!r}")
     return "，".join(parts)
+
+
+# 提交日志中只记录长度、不记录明文的字段（地址 / 经纬度 / 备注 / 图片 objectid / 应签到城市 可能含个人信息）
+_SENSITIVE_PAYLOAD_FIELDS = frozenset({"address", "geolocation", "remark", "images", "shouldSignAddress"})
+
+
+def _mask_path_id(url: str) -> str:
+    """把 URL 路径末段（提交接口中的账号标识 cxid）只保留末 4 位，用于日志。"""
+    head, sep, tail = url.rpartition("/")
+    if not sep or not tail:
+        return url
+    return f"{head}/***{tail[-4:]}" if len(tail) > 4 else f"{head}/***"
+
+
+def _payload_summary(payload: dict) -> str:
+    """提交字段摘要：普通字段记值，敏感字段只记长度，空值标"空"，便于对照官方客户端的抓包结果。"""
+    parts = []
+    for key, value in payload.items():
+        text = "" if value is None else str(value)
+        if key in _SENSITIVE_PAYLOAD_FIELDS:
+            parts.append(f"{key}=<len={len(text)}>" if text else f"{key}=空")
+        else:
+            parts.append(f"{key}={value!r}" if text else f"{key}=空")
+    return ", ".join(parts)
+
+
+def _cookie_names(session: requests.Session) -> str:
+    """只列出 session 携带的 Cookie 名称（不含值），用于判断提交时是否缺少鉴权 Cookie。"""
+    try:
+        return ",".join(sorted({str(c.name) for c in session.cookies})) or "(无)"
+    except Exception:
+        return "(不可用)"
 
 
 def _judge_submit_result(
@@ -403,6 +442,104 @@ def _already_signed_result(clockin_type: str, st: TodayClockinStatus) -> Clockin
     return None
 
 
+def _mask_salt(salt: str) -> str:
+    """日志中的 salt 只保留首尾几位，避免把服务端校验值完整写入日志。"""
+    s = str(salt or "")
+    if len(s) <= 10:
+        return "***"
+    return f"{s[:6]}…{s[-4:]}（len={len(s)}）"
+
+
+# --------------------------------------------------------------------------- #
+# 新版打卡页面内联参数（抓包确认：提交接口依赖 salt / addrId 等查询参数）
+# --------------------------------------------------------------------------- #
+def _parse_coord(text) -> tuple[float, float] | None:
+    """解析 "经度,纬度" 文本；格式不符返回 None。"""
+    m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*", str(text or ""))
+    return (float(m.group(1)), float(m.group(2))) if m else None
+
+
+def _haversine_m(lng1: float, lat1: float, lng2: float, lat2: float) -> float:
+    """两点球面距离（米），与页面地图插件使用的球面距离口径一致。"""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(min(1.0, a)))
+
+
+def _decode_js_string(raw: str) -> str:
+    """还原页面内联 JS 字符串里的 \\uXXXX / \\" 等转义；无法解析时原样返回。"""
+    try:
+        value = json.loads('"' + raw + '"')
+        return value if isinstance(value, str) else raw
+    except ValueError:
+        return raw
+
+
+def parse_clockin_page(html: str) -> dict:
+    """
+    从打卡页面（/internship/clockin-user/app/stu-clockin/{planId}）的 HTML 中提取提交所需的内联数据。
+    任何一项取不到都返回空字符串，由调用方决定是否中止；本函数不抛异常。
+    """
+    out = {
+        "salt": "", "addr_id": "", "work_start": "", "work_end": "",
+        "sign_location": "", "work_address": "",
+    }
+    if not html:
+        return out
+    m = re.search(r"\bsalt\s*:\s*[\"']?([0-9A-Za-z]{16,128})[\"']?", html)
+    if m:
+        out["salt"] = m.group(1)
+    m = re.search(r"\baddrId\s*:\s*(\d+)", html)
+    if m:
+        out["addr_id"] = m.group(1)
+    # 页面数据对象里的键不带引号（location: "..."），地址列表 JSON 里的键带引号（"location": "..."），用否定回顾区分
+    m = re.search(r'(?<![\w"\'])workAddress\s*:\s*"((?:[^"\\]|\\.)*)"', html)
+    if m:
+        out["work_address"] = _decode_js_string(m.group(1)).strip()
+    m = re.search(r'(?<![\w"\'])location\s*:\s*"([^"]*)"', html)
+    if m:
+        out["sign_location"] = _decode_js_string(m.group(1)).strip()
+
+    # 打卡地址列表：优先取 id 等于 addrId 的记录中的 workStart / workEnd，其次是第一条记录
+    best = None
+    for item in re.finditer(r'"id"\s*:\s*(\d+)\s*,', html):
+        seg = html[item.end():item.end() + 1500]
+        ws = re.search(r'"workStart"\s*:\s*"([^"]*)"', seg)
+        we = re.search(r'"workEnd"\s*:\s*"([^"]*)"', seg)
+        loc = re.search(r'"location"\s*:\s*"([^"]*)"', seg)
+        if not (ws and we):
+            continue
+        candidate = (item.group(1), ws.group(1), we.group(1), loc.group(1) if loc else "")
+        if item.group(1) == out["addr_id"]:
+            best = candidate
+            break
+        if best is None:
+            best = candidate
+    if best:
+        out["work_start"], out["work_end"] = best[1], best[2]
+        if not out["sign_location"]:
+            out["sign_location"] = best[3]
+    return out
+
+
+def _fetch_clockin_page(session: requests.Session, plan_id: str, on_log: LogFn = None) -> tuple[dict | None, str]:
+    """
+    读取打卡页面并解析内联参数。返回 (参数字典, 错误信息)：参数字典为 None 表示读取失败，调用方必须中止提交。
+    """
+    page_url = f"https://sx.chaoxing.com/internship/clockin-user/app/stu-clockin/{plan_id}"
+    try:
+        resp = request_with_retry(session.get, page_url)
+    except requests.exceptions.RequestException as e:
+        return None, f"[新版] 读取打卡页面失败（{type(e).__name__}），未提交打卡"
+    if _is_redirected(resp, page_url):
+        return None, "[新版] 登录失效"
+    if resp.status_code != 200:
+        return None, f"[新版] 读取打卡页面失败（HTTP {resp.status_code}），未提交打卡"
+    return parse_clockin_page(resp.text or ""), ""
+
+
 # --------------------------------------------------------------------------- #
 # 新版打卡（原 new_clockin 重构）
 # --------------------------------------------------------------------------- #
@@ -498,52 +635,128 @@ def _new_clockin(
             api_version="new", no_fallback=True,
         )
 
+    # 提交接口依赖打卡页面内联的 salt / addrId（抓包确认：缺失时服务端返回 HTTP 400 无权限）。
+    # 取不到就中止，绝不带残缺参数提交。
+    page, page_err = _fetch_clockin_page(session, plan.plan_id, on_log)
+    if page is None:
+        return ClockinResult(False, page_err, api_version="new", no_fallback=True)
+    salt = page.get("salt") or ""
+    addr_id = page.get("addr_id") or ""
+    if not salt or not addr_id:
+        _log(
+            on_log,
+            f"[新版] 打卡页面缺少提交参数（salt={'有' if salt else '无'}，addrId={'有' if addr_id else '无'}），已停止提交",
+            "WARNING",
+        )
+        return ClockinResult(
+            False, "[新版] 打卡页面未提供 salt/addrId（页面结构可能已变化），已停止提交（未发出打卡请求）",
+            api_version="new", no_fallback=True,
+        )
+    _log(on_log, f"[新版] 打卡页面参数：salt={_mask_salt(salt)}，addrId={addr_id}")
+
     if is_ontimesign:
         add_url = f"https://sx.chaoxing.com/internship/clockin-user/stu/addclockin/{cxid}"
     else:
         add_url = f"https://sx.chaoxing.com/internship/clockin-user/stu/addclockinOnceInDay/{cxid}"
+    base_url = add_url
+    page_url = f"https://sx.chaoxing.com/internship/clockin-user/app/stu-clockin/{plan.plan_id}"
 
     status_name = "上班" if clockin_type == "0" else "下班"
 
+    # 打卡地点上下班时间：页面地址记录 → 今日记录中的应签到时间 → 计划详情 recruitVo
+    rec_pair = (
+        _first_non_empty(rec.get("sshouldSignTime")),
+        _first_non_empty(rec.get("eshouldSignTime")),
+    )
+    work_start = _first_non_empty(page.get("work_start"), rec_pair[0], work_start)
+    work_end = _first_non_empty(page.get("work_end"), rec_pair[1], work_end)
+    should_sign_address = _first_non_empty(
+        page.get("work_address"),
+        rec.get("sshouldSignAddress") if clockin_type == "0" else rec.get("eshouldSignAddress"),
+    )
+
+    # 距离：配置坐标 → 打卡地点坐标（球面距离，整数米）。算不出时按 0 处理并告警，绝不发送 NaN
+    geolocation = str(config.get("location", "") or "").strip()
+    my_coord = _parse_coord(geolocation)
+    sign_coord = _parse_coord(page.get("sign_location"))
+    if my_coord and sign_coord:
+        distance_m = _haversine_m(my_coord[0], my_coord[1], sign_coord[0], sign_coord[1])
+    else:
+        distance_m = None
+        _log(on_log, "[新版] 无法计算到打卡地点的距离（配置坐标或页面打卡地点坐标缺失/格式异常），offset 按 0 提交", "WARNING")
+    try:
+        allow_offset_num = float(allow_offset)
+    except (TypeError, ValueError):
+        allow_offset_num = 2000.0
+    offset = int(distance_m) if distance_m is not None else 0
+    inir = 1 if (distance_m is not None and distance_m > allow_offset_num) else 0
+
+    images_json = json.dumps(config.get("pictureAry", [])) if config.get("pictureAry") else ""
     payload = {
+        "isOnTimeSign": 1 if is_ontimesign else 0,
+        "cfaid": "",
+        "mockData": "",
         "id": clockin_id,
         "type": clockin_type,
         "recruitId": recruit_id,
         "pcid": pcid,
         "pcmajorid": pcmajorid,
         "address": config.get("address", ""),
-        "geolocation": config.get("location", ""),
-        "remark": config.get("remark", ""),
         "workStart": work_start,
         "workEnd": work_end,
-        "images": json.dumps(config.get("pictureAry", [])) if config.get("pictureAry") else "",
+        "images": images_json,
         "allowOffset": allow_offset,
-        "offset": "NaN",
+        "offset": offset,
         "offduty": 0,
         "codecolor": "",
         "havestar": "",
         "worktype": "",
-        "changeLocation": "",
         "statusName": status_name,
-        "shouldSignAddress": "",
+        "shouldSignAddress": should_sign_address,
     }
     # requests 表单编码会丢弃值为 None 的键，统一转为空字符串避免参数缺失
     payload = {k: ("" if v is None else v) for k, v in payload.items()}
 
-    # cxid 即学生超星 uid（账号标识），日志里只保留末 4 位
+    # 查询参数与官方页面提交脚本一致：salt、inir（是否在范围外）、geolocation（当前坐标）、
+    # changeLocation（调整后的坐标，未调整为空）、addrId（打卡地址记录 id）
+    query = urllib.parse.urlencode({
+        "salt": salt,
+        "inir": inir,
+        "geolocation": geolocation,
+        "changeLocation": "",
+        "addrId": addr_id,
+    })
+    add_url = f"{base_url}?{query}"
+    headers = {
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": "https://sx.chaoxing.com",
+        "Referer": page_url,
+    }
+
+    # cxid 即学生超星 uid（账号标识），日志里只保留末 4 位；salt 不出现在 URL 日志里
     _log(
         on_log,
         f"[新版] 参数组装（未打卡分支={'今日已有部分记录' if rec else '今日无记录'}）："
         f"type={clockin_type}, cxid=***{str(cxid)[-4:]}, id={clockin_id or '(空)'}, pcmajorid={pcmajorid!r}, "
         f"recruitId={recruit_id}, pcid={pcid}",
     )
-    _log(on_log, f"[新版] 提交{status_name}打卡")
+    _log(
+        on_log,
+        f"[新版] 提交{status_name}打卡 → POST {_mask_path_id(base_url)}"
+        f"（查询参数：salt=已携带，inir={inir}，addrId={addr_id}；isontimesign={bool(is_ontimesign)}）",
+    )
+    _log(on_log, f"[新版] 提交字段：{_payload_summary(payload)}")
+    _log(
+        on_log,
+        f"[新版] 请求头：User-Agent=移动端，Referer=打卡页，Origin/X-Requested-With=已设置；Cookie 名称：{_cookie_names(session)}",
+    )
     try:
         # 打卡提交是非幂等写请求：超时后绝不自动重试（请求可能已被处理）
-        resp = request_with_retry(session.post, add_url, data=payload, retry_on_timeout=False)
+        resp = request_with_retry(session.post, add_url, data=payload, headers=headers, retry_on_timeout=False)
     except requests.exceptions.RequestException as e:
         # POST 已发出但网络异常属于结果未知，绝不回退到旧链路重复提交；
-        # 仅保留异常类型名，避免异常文本中的完整 URL 泄露 cxid
+        # 仅保留异常类型名，避免异常文本中的完整 URL 泄露 cxid 或 salt
         return ClockinResult(
             False, f"[新版] 提交请求网络异常，无法确认结果（{type(e).__name__}），请手动核对后再操作",
             api_version="new", unconfirmed=True,
@@ -557,7 +770,80 @@ def _new_clockin(
             )
         return ClockinResult(False, "[新版] 登录失效", api_version="new")
 
-    return _judge_submit_result(resp, "新版", "new", f"{status_name}打卡", on_log)
+    result = _judge_submit_result(resp, "新版", "new", f"{status_name}打卡", on_log)
+    if result.success:
+        result = _submit_remark_and_images(
+            session, result, resp, payload, headers,
+            remark=str(config.get("remark", "") or ""), on_log=on_log,
+        )
+    return result
+
+
+def _submit_remark_and_images(
+    session: requests.Session,
+    result: ClockinResult,
+    resp: requests.Response,
+    payload: dict,
+    headers: dict,
+    remark: str = "",
+    on_log: LogFn = None,
+) -> ClockinResult:
+    """
+    打卡成功后单独提交备注 / 图片（接口 addclockinOnceInDay-remark，与官方页面一致）。
+    备注和图片都为空时不发请求；该请求失败只记告警并附加到结果消息，不改变"打卡已成功"的结论。
+    """
+    remark = str(remark or "").strip()
+    images = payload.get("images", "") or ""
+    if not remark and not images:
+        return result
+
+    record_id = payload.get("id", "")
+    try:
+        body = resp.json()
+        data = body.get("data") if isinstance(body, dict) else None
+        if isinstance(data, dict) and data.get("id") not in (None, ""):
+            record_id = data["id"]
+    except (ValueError, AttributeError):
+        pass
+
+    remark_url = "https://sx.chaoxing.com/internship/clockin-user/stu/addclockinOnceInDay-remark"
+    remark_payload = {
+        "id": record_id,
+        "type": payload.get("type", ""),
+        "recruitId": payload.get("recruitId", ""),
+        "pcid": payload.get("pcid", ""),
+        "pcmajorid": payload.get("pcmajorid", ""),
+        "remark": remark,
+        "images": images,
+    }
+    _log(on_log, "[新版] 打卡成功，单独提交备注/图片 → POST .../stu/addclockinOnceInDay-remark")
+    try:
+        # 同为写请求：超时不重试
+        r = request_with_retry(session.post, remark_url, data=remark_payload, headers=headers, retry_on_timeout=False)
+    except requests.exceptions.RequestException as e:
+        return _remark_failed(result, f"网络异常（{type(e).__name__}）", on_log)
+
+    if _is_redirected(r, remark_url):
+        return _remark_failed(result, "请求被重定向", on_log)
+    try:
+        data = r.json()
+    except ValueError:
+        data = None
+    if r.status_code == 200 and isinstance(data, dict) and str(data.get("result")) == "0":
+        _log(on_log, "[新版] 备注/图片提交成功")
+        return result
+    reason = ""
+    if isinstance(data, dict):
+        reason = str(data.get("errorMsg") or "").strip()
+    return _remark_failed(result, f"HTTP {r.status_code}" + (f"：{reason}" if reason else ""), on_log)
+
+
+def _remark_failed(result: ClockinResult, reason: str, on_log: LogFn = None) -> ClockinResult:
+    msg = f"备注/图片未提交成功（{reason}），不影响本次打卡结果"
+    _log(on_log, f"[新版] {msg}", "WARNING")
+    return ClockinResult(
+        True, f"{result.message}；{msg}", detail=result.detail, api_version=result.api_version,
+    )
 
 
 # --------------------------------------------------------------------------- #

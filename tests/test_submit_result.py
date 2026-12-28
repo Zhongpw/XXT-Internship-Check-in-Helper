@@ -83,10 +83,16 @@ class FakeSession:
             return FakeResponse(url, 200, "您还没有被分配实习计划。")
         if "base/cacheUserOrg" in url:
             return _json(url, {"site": []})
+        if "clockin-user/app/stu-clockin/" in url:
+            # 打卡页面：内联 salt / addrId（虚构值），新版提交必需
+            return FakeResponse(url, 200, CLOCKIN_PAGE)
         raise AssertionError(f"未预期的 GET: {url}")
 
     def post(self, url, **kwargs):
         self.requested.append(("POST", url))
+        if "stu/addclockinOnceInDay-remark" in url:
+            self.remark_posts = getattr(self, "remark_posts", 0) + 1
+            return _json(url, {"result": 0, "data": None})
         if "stu/addclockin" in url:
             self.submit_posts.append(url)
             resp = self.submit_responses.pop(0)
@@ -99,6 +105,21 @@ class FakeSession:
 
 
 CONFIG = {"address": "测试地址", "location": "113.1,34.1"}
+
+# 打卡页面夹具（虚构值）：字段结构照抄真实页面内联的 Vue 数据对象
+CLOCKIN_PAGE = """
+<script>
+var stuClockin = new Vue({ el: '#stu-clockin', data() { return {
+  mustInRangeSign: false,
+  addrId: 9001,
+  currentFaceId: '', mockData: '',
+  salt: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  location: "113.1000,34.1000",
+  workAddress: "\\u6D4B\\u8BD5\\u5E02",
+  dbRecruitAddressList: [{"id":9001,"fid":3,"signOutLocation":"113.1000,34.1000","signOutAddress":"\\u6D4B\\u8BD5\\u5730\\u5740","recruitId":7,"formUserId":0,"workStart":"07:20","myData":true,"workEnd":"23:59","address":"\\u6D4B\\u8BD5\\u5730\\u5740","location":"113.1000,34.1000","offset":0,"pcid":0,"pcmajorid":0,"updatestatus":2,"isworktime":0,"scheduleType":0,"createdUser":9}],
+}}}})
+</script>
+"""
 
 
 class JudgeSubmitResponseTest(unittest.TestCase):
