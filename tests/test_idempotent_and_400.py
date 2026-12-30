@@ -269,7 +269,7 @@ class ClockinIdempotencyAnd400Test(unittest.TestCase):
         # 提交 URL = 接口路径（以 cxid 结尾）+ 查询参数（salt 等）
         self.assertTrue(urllib.parse.urlsplit(post_url).path.endswith("/addclockinOnceInDay/123456789"), post_url)
         self.assertIn("salt=", _query(post_url))
-        self.assertEqual(body["id"], "")
+        self.assertEqual(body["id"], 0)  # 未打卡且页面无记录 id：数值 0（官方：clockin.id || 0）
         self.assertEqual(str(body["recruitId"]), "2000001")
         self.assertEqual(str(body["pcid"]), "30001")
         self.assertNotIn(None, body.values())
@@ -437,14 +437,21 @@ class NewClockinSaltQueryTest(unittest.TestCase):
         self.assertEqual(q["salt"], FAKE_SALT)
         self.assertEqual(q["inir"], "0", "配置坐标距打卡地点约 1.4 公里，在 2000 米范围内")
         self.assertEqual(q["geolocation"], CFG["location"])
-        self.assertEqual(q["changeLocation"], "")
+        # changeLocation 与官方脚本一致：取页面 #location（打卡地点坐标），不再发空串
+        self.assertEqual(q["changeLocation"], "113.274,23.138")
         self.assertEqual(q["addrId"], "9001")
-        # 表单：geolocation / changeLocation 只在查询串，空备注不发送；补齐官方字段
-        for key in ("geolocation", "changeLocation", "remark"):
-            self.assertNotIn(key, body)
+        # 表单：严格对齐抓包成功请求的 17 个字段（无 codecolor / havestar / worktype；
+        # geolocation / changeLocation 只在查询串，空备注不发送）
+        self.assertEqual(
+            set(body),
+            {"isOnTimeSign", "cfaid", "mockData", "id", "type", "recruitId", "pcid", "pcmajorid", "address",
+             "workStart", "workEnd", "images", "allowOffset", "offset", "offduty", "statusName", "shouldSignAddress"},
+        )
+        # 未打卡日 id 为数值 0（官方：stuClockin.clockin.id || 0），不再发送空字符串
+        self.assertEqual(body["id"], 0)
         self.assertEqual(body["isOnTimeSign"], 0)
         self.assertEqual(body["cfaid"], "")
-        self.assertEqual(body["mockData"], "")
+        self.assertEqual(body["mockData"], '{"strategy":500,"probability":1}')
         self.assertEqual(body["workStart"], "07:20")
         self.assertEqual(body["workEnd"], "23:59")
         self.assertEqual(body["shouldSignAddress"], "测试市")
@@ -456,7 +463,39 @@ class NewClockinSaltQueryTest(unittest.TestCase):
         self.assertNotIn(FAKE_SALT, text)
         self.assertIn(FAKE_SALT[:6] + "…", text)
         self.assertNotIn(CFG["location"], text)
+        self.assertNotIn("113.274,23.138", text, "打卡地点坐标不得明文落日志")
+        self.assertIn("changeLocation=已携带", text)
         self.assertIn("Cookie 名称：", text)
+
+    def test_record_id_falls_back_to_page_clockin_id_then_zero(self):
+        # 今日无记录（未签到）但页面 #clockinId 有值：使用页面记录 id
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        s.clockin_page = CLOCKIN_PAGE + '<input id="clockinId" type="hidden" value="7001">'
+        result = clockin_main(s, "0", CFG)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(s.posts[0][1]["id"], "7001")
+        # 今日无记录且页面为内联 clockin 对象：从对象内取 id
+        s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
+        s.clockin_page = CLOCKIN_PAGE + '<script>var x = { clockin: { workHours: null, id: 7002, recruitId: 2000001 } }</script>'
+        result = clockin_main(s, "0", CFG)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(s.posts[0][1]["id"], "7002")
+        # 今日记录优先于页面
+        s = RoutingSession({"result": 0, "data": SIGNED_RECORD | {"sclockinStatus": 0, "sclockinTime": None}}, [MAIN_OK])
+        result = clockin_main(s, "0", CFG)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual(str(s.posts[0][1]["id"]), "700000001")
+
+    def test_submit_summary_reports_msg_errorcode_and_data_shape(self):
+        from core.clockin import _submit_summary
+        body = {"result": 1, "msg": None, "data": None, "errorCode": 500, "errorMsg": "打卡异常"}
+        self.assertEqual(_submit_summary(json.dumps(body)), "result=1，errorMsg='打卡异常'，errorCode='500'，data=None")
+        self.assertEqual(
+            _submit_summary(json.dumps({"result": 0, "data": {"id": 1, "status": 1, "address": "不应出现"}})),
+            "result=0，data=dict(address, id, status)",
+        )
+        self.assertEqual(_submit_summary(json.dumps({"result": 0, "data": [{"id": 1}]})), "result=0，data=list(len=1)")
+        self.assertEqual(_submit_summary(json.dumps({"result": 0, "msg": "ok", "data": {}})), "result=0，msg='ok'，data=dict(空)")
 
     def test_out_of_range_sets_inir_1_and_integer_offset(self):
         s = RoutingSession(UNSIGN_BODY, [MAIN_OK])
@@ -587,7 +626,7 @@ class ParseClockinPageTest(unittest.TestCase):
         for html in ("", None, "<html>login</html>", "salt: 12345"):
             page = parse_clockin_page(html)  # type: ignore[arg-type]
             self.assertEqual(page, {"salt": "", "addr_id": "", "work_start": "", "work_end": "",
-                                    "sign_location": "", "work_address": ""}, html)
+                                    "sign_location": "", "work_address": "", "clockin_id": ""}, html)
 
     def test_addr_id_zero_is_accepted(self):
         page = parse_clockin_page("var stuClockin = { addrId: 0, salt: 'abcdef0123456789abcdef' };")

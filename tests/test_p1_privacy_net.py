@@ -201,7 +201,9 @@ class SubmitLogPrivacyTest(unittest.TestCase):
 
     def test_submit_summary_keeps_only_result_and_errormsg(self):
         body = {"result": 1, "errorMsg": "未签到", "data": {"address": "测试路 1 号", "location": "113.264,23.129"}}
-        self.assertEqual(clockin._submit_summary(json.dumps(body, ensure_ascii=False)), "result=1，errorMsg='未签到'")
+        # data 只记键名，不记可能含个人信息的明文
+        self.assertEqual(clockin._submit_summary(json.dumps(body, ensure_ascii=False)),
+                         "result=1，errorMsg='未签到'，data=dict(address, location)")
         self.assertEqual(clockin._submit_summary('{"result": 0}'), "result=0")
         self.assertEqual(clockin._submit_summary("<html>login</html>"), "非 JSON：'<html>login</html>'")
         self.assertEqual(clockin._submit_summary("[1]"), "JSON list")
@@ -210,7 +212,7 @@ class SubmitLogPrivacyTest(unittest.TestCase):
         # 真实 HTTP 400 响应：{"result":0,"error":"Bad Request","status":400,"errorMsg":"无权限"}
         body = {"result": 0, "error": "Bad Request", "status": 400, "errorMsg": "无权限", "data": {"address": "不应出现"}}
         summary = clockin._submit_summary(json.dumps(body, ensure_ascii=False))
-        self.assertEqual(summary, "result=0，errorMsg='无权限'，error='Bad Request'，status=400")
+        self.assertEqual(summary, "result=0，errorMsg='无权限'，error='Bad Request'，status=400，data=dict(address)")
 
     def test_submit_diagnostics_mask_path_id_and_sensitive_fields(self):
         url = "https://sx.chaoxing.com/internship/clockin-user/stu/addclockinOnceInDay/123456789"

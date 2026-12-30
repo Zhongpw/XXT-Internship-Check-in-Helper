@@ -168,8 +168,9 @@ def judge_submit_response(resp: requests.Response) -> tuple[str, str]:
 
 def _submit_summary(raw: str) -> str:
     """
-    提交响应的日志摘要：只保留判定所需的 result / errorMsg，不把完整响应原文
-    （可能含地址、经纬度、cxid 等字段）写进日志。非 JSON 响应只保留前 80 个字符。
+    提交响应的日志摘要：保留判定所需的 result / errorMsg / msg / errorCode / error / status，
+    以及 data 的类型与键名（不记录 data 的明文，可能含地址、经纬度、cxid 等个人信息）。
+    非 JSON 响应只保留前 80 个字符。
     """
     try:
         data = json.loads(raw)
@@ -178,14 +179,25 @@ def _submit_summary(raw: str) -> str:
     if not isinstance(data, dict):
         return f"JSON {type(data).__name__}"
     parts = [f"result={data.get('result')!r}"]
-    if data.get("errorMsg"):
-        parts.append(f"errorMsg={str(data['errorMsg'])[:200]!r}")
-    # 服务端异常处理器常见的附加字段（error / status），不含个人信息，保留以便定位是哪一层拒绝
-    if data.get("error"):
-        parts.append(f"error={str(data['error'])[:60]!r}")
+    for key, limit in (("errorMsg", 200), ("msg", 200), ("errorCode", 60), ("error", 60)):
+        if data.get(key):
+            parts.append(f"{key}={str(data[key])[:limit]!r}")
     if data.get("status") is not None:
         parts.append(f"status={data.get('status')!r}")
+    if "data" in data:
+        parts.append(f"data={_describe_data(data['data'])}")
     return "，".join(parts)
+
+
+def _describe_data(value) -> str:
+    """响应 data 字段的摘要：标量（数字/布尔/None）直接记录；字典只记键名；列表只记长度与首项类型。"""
+    if value is None or isinstance(value, (bool, int, float)):
+        return repr(value)
+    if isinstance(value, dict):
+        return "dict(" + ", ".join(sorted(str(k) for k in value)) + ")" if value else "dict(空)"
+    if isinstance(value, list):
+        return f"list(len={len(value)})"
+    return type(value).__name__
 
 
 # 提交日志中只记录长度、不记录明文的字段（地址 / 经纬度 / 备注 / 图片 objectid / 应签到城市 可能含个人信息）
@@ -229,7 +241,7 @@ def _judge_submit_result(
 ) -> ClockinResult:
     """把提交响应转换成 ClockinResult，并把结构化摘要（非完整原文）写入日志。"""
     raw = resp.text or ""
-    _log(on_log, f"[{tag}] 提交返回（HTTP {resp.status_code}，{len(raw)} 字节）：{_submit_summary(raw)}")
+    _log(on_log, f"[{tag}] 提交返回（HTTP {resp.status_code}，{len(raw)} 字符）：{_submit_summary(raw)}")
 
     if _redirected_submit(resp):
         # POST 之后被重定向（含 302 后 GET 登录页 / 结果页）：服务端是否已处理未知，不能判为失败或登录失效
@@ -484,7 +496,7 @@ def parse_clockin_page(html: str) -> dict:
     """
     out = {
         "salt": "", "addr_id": "", "work_start": "", "work_end": "",
-        "sign_location": "", "work_address": "",
+        "sign_location": "", "work_address": "", "clockin_id": "",
     }
     if not html:
         return out
@@ -494,6 +506,19 @@ def parse_clockin_page(html: str) -> dict:
     m = re.search(r"\baddrId\s*:\s*(\d+)", html)
     if m:
         out["addr_id"] = m.group(1)
+    # 每日打卡记录 id：官方脚本为 stuClockin.clockin.id || 0（隐藏域 #clockinId 同源）。
+    # 优先取隐藏域，其次取内联 clockin 对象里紧随其后的 id（只在该对象开头的窗口内找，避免误取其他对象的 id）
+    m = re.search(r'<input[^>]*\bid="clockinId"[^>]*\bvalue="(\d+)"', html)
+    if m is None:
+        m = re.search(r'<input[^>]*\bvalue="(\d+)"[^>]*\bid="clockinId"', html)
+    if m is None:
+        m = re.search(r"\bclockin\s*:\s*\{(.{0,400})", html, re.S)
+        if m:
+            inner = re.search(r'(?<![\w"])"?id"?\s*:\s*(\d+)', m.group(1))
+            if inner:
+                out["clockin_id"] = inner.group(1)
+    else:
+        out["clockin_id"] = m.group(1)
     # 页面数据对象里的键不带引号（location: "..."），地址列表 JSON 里的键带引号（"location": "..."），用否定回顾区分
     m = re.search(r'(?<![\w"\'])workAddress\s*:\s*"((?:[^"\\]|\\.)*)"', html)
     if m:
@@ -622,7 +647,7 @@ def _new_clockin(
     # 只读实测确认：cxid 即学生超星 uid（与 plan.uid / detail_data.uid 完全一致，未打卡时也能获取）；
     # pcid 对应 dgsxpc 配置的 id；recruitId 在详情接口的 recruitId / planUserRecruit.recruitId / recruitVo.id 中。
     cxid = _first_non_empty(rec.get("cxid"), plan.uid, detail_data.get("uid"))
-    clockin_id = _first_non_empty(rec.get("id"))  # 每日打卡记录 id；未打卡无记录时为空，由服务端新建
+    clockin_id = _first_non_empty(rec.get("id"))  # 每日打卡记录 id；未打卡无记录时回退到页面 #clockinId，仍无则为 0（官方脚本：clockin.id || 0）
     recruit_id = _first_non_empty(
         rec.get("recruitId"), detail_data.get("recruitId"), pur.get("recruitId"), recruit_vo.get("recruitId"), recruit_vo.get("id")
     )
@@ -652,7 +677,9 @@ def _new_clockin(
             False, "[新版] 打卡页面未提供 salt/addrId（页面结构可能已变化），已停止提交（未发出打卡请求）",
             api_version="new", no_fallback=True,
         )
-    _log(on_log, f"[新版] 打卡页面参数：salt={_mask_salt(salt)}，addrId={addr_id}")
+    _log(on_log, f"[新版] 打卡页面参数：salt={_mask_salt(salt)}，addrId={addr_id}，clockinId={page.get('clockin_id') or '(无)'}")
+    # 记录 id 与官方脚本一致：今日记录 id → 页面 #clockinId → 数值 0（不再发送空字符串）
+    clockin_id = _first_non_empty(clockin_id, page.get("clockin_id"), 0)
 
     if is_ontimesign:
         add_url = f"https://sx.chaoxing.com/internship/clockin-user/stu/addclockin/{cxid}"
@@ -695,7 +722,9 @@ def _new_clockin(
     payload = {
         "isOnTimeSign": 1 if is_ontimesign else 0,
         "cfaid": "",
-        "mockData": "",
+        # 官方客户端成功抓包（xxtall.saz，raw/313_c.txt）使用该字段值；
+        # 与会话/地址等动态参数分开处理，不缓存抓包中的个人令牌或 salt。
+        "mockData": json.dumps({"strategy": 500, "probability": 1}, separators=(",", ":")),
         "id": clockin_id,
         "type": clockin_type,
         "recruitId": recruit_id,
@@ -708,22 +737,22 @@ def _new_clockin(
         "allowOffset": allow_offset,
         "offset": offset,
         "offduty": 0,
-        "codecolor": "",
-        "havestar": "",
-        "worktype": "",
         "statusName": status_name,
         "shouldSignAddress": should_sign_address,
     }
+    # 注：官方页面没有 codecolor / havestar / worktype 输入框，jQuery 序列化时省略 undefined，
+    # 抓包成功请求的表单为以上 17 个字段，这里不再发送这三个空字段。
     # requests 表单编码会丢弃值为 None 的键，统一转为空字符串避免参数缺失
     payload = {k: ("" if v is None else v) for k, v in payload.items()}
 
     # 查询参数与官方页面提交脚本一致：salt、inir（是否在范围外）、geolocation（当前坐标）、
-    # changeLocation（调整后的坐标，未调整为空）、addrId（打卡地址记录 id）
+    # changeLocation（#location：所选打卡地点的坐标，官方页面非空）、addrId（打卡地址记录 id）
+    change_location = str(page.get("sign_location") or "").strip()
     query = urllib.parse.urlencode({
         "salt": salt,
         "inir": inir,
         "geolocation": geolocation,
-        "changeLocation": "",
+        "changeLocation": change_location,
         "addrId": addr_id,
     })
     add_url = f"{base_url}?{query}"
@@ -738,13 +767,13 @@ def _new_clockin(
     _log(
         on_log,
         f"[新版] 参数组装（未打卡分支={'今日已有部分记录' if rec else '今日无记录'}）："
-        f"type={clockin_type}, cxid=***{str(cxid)[-4:]}, id={clockin_id or '(空)'}, pcmajorid={pcmajorid!r}, "
+        f"type={clockin_type}, cxid=***{str(cxid)[-4:]}, id={clockin_id}, pcmajorid={pcmajorid!r}, "
         f"recruitId={recruit_id}, pcid={pcid}",
     )
     _log(
         on_log,
         f"[新版] 提交{status_name}打卡 → POST {_mask_path_id(base_url)}"
-        f"（查询参数：salt=已携带，inir={inir}，addrId={addr_id}；isontimesign={bool(is_ontimesign)}）",
+        f"（查询参数：salt=已携带，inir={inir}，addrId={addr_id}，changeLocation={'已携带' if change_location else '空'}；isontimesign={bool(is_ontimesign)}）",
     )
     _log(on_log, f"[新版] 提交字段：{_payload_summary(payload)}")
     _log(
