@@ -4,7 +4,7 @@
 字段说明见 config/config.example.json。
 
 安全约定：
-  · password / amap_key 落盘前加密（core/secrets.py），读取时按密文前缀解密；加密方案由
+  · password / amap_key / bark_url 落盘前加密（core/secrets.py），读取时按密文前缀解密；加密方案由
     secret_store 选择："dpapi"（默认，Windows DPAPI）或 "keyfile"（用户目录随机密钥文件）。
     旧版明文配置可正常读取，并在下一次加载 / 保存时自动迁移为当前方案的密文；
     已用另一方案加密的密文同样可读，并在下一次加载时迁移为当前方案。
@@ -38,6 +38,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # --- 以下为桌面软件新增字段 ---
     "planId": "",          # 目标实习计划 ID；空则自动选"唯一进行中"的计划
     "amap_key": "",        # 高德 API Key；留空则选址退化为纯手动
+    "bark_url": "",        # Bark 推送链接（可选）；留空不推送，落盘加密保存
     "clockin_type_default": "0",   # 静默模式默认打卡类型：0=上班 1=下班
     "legacy_fallback": False,      # 新版提交业务失败后是否回退旧版 1/2 链路；默认关闭
     "secret_store": DEFAULT_SECRET_STORE,  # 敏感字段落盘加密方案："dpapi"（默认）| "keyfile"
@@ -47,7 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 REQUIRED_FIELDS = ("username", "password", "address", "location")
 
 # 落盘时加密的敏感字段
-SECRET_FIELDS = ("password", "amap_key")
+SECRET_FIELDS = ("password", "amap_key", "bark_url")
 
 
 def normalize_location(location_text: Any) -> str:
@@ -157,7 +158,7 @@ def load_config_ex() -> tuple[dict[str, Any], str]:
         if value.startswith((DPAPI_PREFIX, KEYFILE_PREFIX)):
             plain, err = unprotect_secret(value, name)
             if err:
-                error = error or err  # 保留第一个（按 password → amap_key 顺序）错误，避免被后一字段覆盖
+                error = error or err  # 保留第一个敏感字段的解密错误，避免被后一字段覆盖
                 config[name] = ""  # 解不出来的密文不能当明文用
                 log_message(f"[config] {err}", "ERROR")
             else:
@@ -172,7 +173,7 @@ def load_config_ex() -> tuple[dict[str, Any], str]:
     if needs_migration and not error and (store == "keyfile" or is_dpapi_available()):
         ok, err = save_config(config)
         if ok:
-            log_message(f"[config] 已将 password / amap_key 自动迁移为 {store} 加密存储", "INFO")
+            log_message(f"[config] 已将 password / amap_key / bark_url 自动迁移为 {store} 加密存储", "INFO")
         else:
             log_message(f"[config] 敏感字段加密迁移失败（{err}），本次仍以明文运行", "WARNING")
     return config, error
@@ -187,7 +188,7 @@ def save_config(config: dict[str, Any]) -> tuple[bool, str]:
     """
     保存配置到 JSON（原子替换）。
     返回 (ok, error_message)。不会抛出异常——调用方不需要 try/except。
-    password / amap_key 非空时按 secret_store 方案以密文落盘；加密失败一律返回错误、不写文件
+    password / amap_key / bark_url 非空时按 secret_store 方案以密文落盘；加密失败一律返回错误、不写文件
     （绝不退化为明文）。仅 dpapi 方案在非 Windows 平台无法加密时保留明文并记 WARNING。
     """
     tmp = _tmp_path()

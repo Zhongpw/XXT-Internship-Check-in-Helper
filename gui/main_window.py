@@ -236,6 +236,16 @@ class MainWindow(QMainWindow):
         pic_row.addWidget(self.upload_btn)
         pform.addRow("打卡图片 pictureAry", pic_row)
         layout.addWidget(param_box)
+
+        bark_box = QGroupBox("Bark 推送（可选）", container)
+        bform = QFormLayout(bark_box)
+        self.bark_url_edit = QLineEdit(bark_box)
+        self.bark_url_edit.setPlaceholderText("例如：https://api.day.app/你的DeviceKey；留空则不推送")
+        bform.addRow("Bark 推送链接 bark_url", self.bark_url_edit)
+        bark_tip = QLabel("填写 Bark App 中复制的推送链接后，打卡成功或异常时会推送到 iPhone；留空不影响打卡（支持自建子路径，保存时自动去掉 ? 参数与末尾 /title/body 后缀）", bark_box)
+        bark_tip.setWordWrap(True)
+        bform.addRow(bark_tip)
+        layout.addWidget(bark_box)
         layout.addStretch(1)
 
         scroll.setWidget(container)
@@ -356,6 +366,7 @@ class MainWindow(QMainWindow):
         self.address_edit.setText(str(cfg.get("address", "") or ""))
         self.location_edit.setText(str(cfg.get("location", "") or ""))
         self.amap_key_edit.setText(str(cfg.get("amap_key", "") or ""))
+        self.bark_url_edit.setText(str(cfg.get("bark_url", "") or ""))
 
     def reload_config(self) -> dict[str, Any]:
         self._config, self._config_error = config_module.load_config_ex()
@@ -386,6 +397,7 @@ class MainWindow(QMainWindow):
             "address": self.address_edit.text(),
             "location": self.location_edit.text(),
             "amap_key": self.amap_key_edit.text(),
+            "bark_url": self.bark_url_edit.text(),
         }
 
     def collect_config(self) -> dict[str, Any]:
@@ -418,6 +430,8 @@ class MainWindow(QMainWindow):
             return False, err
 
         # 地址与经纬度属于个人位置信息，不写入日志；只记录本次变更了哪些字段
+        # 保存成功后把规范化后的 Bark 链接回填到输入框（例如粘贴完整链接自动提取为 .../<DeviceKey>）
+        self.bark_url_edit.setText(str(cfg.get("bark_url") or ""))
         changed = sorted(k for k in cfg if cfg.get(k) != self._config.get(k))
         self._config = cfg
         self.status_label.setText("配置已保存")

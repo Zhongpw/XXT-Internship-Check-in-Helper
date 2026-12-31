@@ -88,6 +88,31 @@ class GuiLogicTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             logic.build_form_config({}, self.valid_values(clockin_type_default="9"))
 
+    def test_bark_url_full_link_extraction(self):
+        # 直接粘贴 Bark App 的完整示例链接，保存时自动提取为 .../<DeviceKey>
+        cfg = logic.build_form_config(
+            {}, self.valid_values(bark_url="  https://api.day.app/FakeDeviceKey1234/title/body?group=example&ttl=600  ")
+        )
+        self.assertEqual(cfg["bark_url"], "https://api.day.app/FakeDeviceKey1234")
+        # 带子路径的自建服务器链接必须完整保留路径（不依赖第 1 段就是密钥的假设）
+        sub_cfg = logic.build_form_config(
+            {}, self.valid_values(bark_url="  https://bark.example.com/bark/key2/  ")
+        )
+        self.assertEqual(sub_cfg["bark_url"], "https://bark.example.com/bark/key2")
+        # 仅带末尾斜杠、自建服务器端口、无路径的合法形式
+        self.assertEqual(
+            logic.build_form_config({}, self.valid_values(bark_url="http://192.0.2.10:8080/FakeDeviceKey1234/"))["bark_url"],
+            "http://192.0.2.10:8080/FakeDeviceKey1234",
+        )
+        with self.assertRaisesRegex(ValueError, "Bark 链接必须以 http:// 或 https:// 开头"):
+            logic.build_form_config({}, self.valid_values(bark_url="ftp://api.day.app/FakeDeviceKey1234"))
+        # 缺少设备密钥（路径无非空段）在保存时即拦截；带密钥的正常通过
+        for no_key in ("http://192.0.2.10:8080", "http://192.0.2.10:8080/", "http://192.0.2.10:8080/?group=x"):
+            with self.subTest(bark_url=no_key), self.assertRaisesRegex(ValueError, "缺少设备密钥"):
+                logic.build_form_config({}, self.valid_values(bark_url=no_key))
+        ok_cfg = logic.build_form_config({}, self.valid_values(bark_url="http://192.0.2.10:8080/key3"))
+        self.assertEqual(ok_cfg["bark_url"], "http://192.0.2.10:8080/key3")
+
     def test_parse_picture_ids_variants(self):
         self.assertEqual(logic.parse_picture_ids('["a", 123, ""]'), ["a", "123"])
         self.assertEqual(logic.parse_picture_ids(" a，b , c "), ["a", "b", "c"])

@@ -15,6 +15,7 @@ import requests
 
 from core import config as config_module
 from core.amap import search_location as amap_search_location
+from core.bark import normalize_bark_url, notify_clockin_result
 from core.auth import login as default_login
 from core.clockin import (
     ClockinPlan,
@@ -63,10 +64,12 @@ def build_form_config(base_config: dict[str, Any], form_values: dict[str, Any]) 
     cfg = dict(base_config or {})
     for key in (
         "username", "password", "schoolid", "planId", "clockin_type_default",
-        "remark", "address", "location", "amap_key",
+        "remark", "address", "location", "amap_key", "bark_url",
     ):
         if key in form_values:
             cfg[key] = str(form_values[key] or "").strip() if key != "password" else str(form_values[key] or "")
+    # Bark 链接去掉首尾空白与末尾 "/"，非 http/https 抛 ValueError（空值放行）
+    cfg["bark_url"] = normalize_bark_url(str(cfg.get("bark_url") or ""))
     if "pictureAry" in form_values:
         cfg["pictureAry"] = parse_picture_ids(form_values["pictureAry"])
 
@@ -90,9 +93,9 @@ def build_form_config(base_config: dict[str, Any], form_values: dict[str, Any]) 
 
 DPAPI_87_SWITCH_TITLE = "当前系统无法使用 DPAPI 加密"
 DPAPI_87_SWITCH_TEXT = (
-    "保存失败：这台电脑拒绝了本程序的 DPAPI 调用（Windows 错误码 87），密码无法以 dpapi 方案加密保存。\n\n"
+    "保存失败：这台电脑拒绝了本程序的 DPAPI 调用（Windows 错误码 87），密码等敏感字段（含 Bark 链接）无法以 dpapi 方案加密保存。\n\n"
     "是否改用 keyfile 方案（在 %LOCALAPPDATA%\\XXT-CheckinHelper\\secret.key 生成随机密钥加密保存）？\n"
-    "· 密码仍以密文落盘，不会以明文保存\n"
+    "· 密码、Bark 链接等敏感字段仍以密文落盘，不会以明文保存\n"
     "· 密钥文件与你的 Windows 账户绑定，请勿删除或分享\n"
     "· 选择「否」则不保存，表单中填写的内容会保留"
 )
@@ -127,9 +130,14 @@ def run_clockin_job(
     log("正在登录学习通…")
     auth = login_fn(cfg["username"], cfg["password"], cfg.get("schoolid", ""))
     if not auth.ok or auth.session is None:
-        return ClockinResult(False, f"登录失败：{auth.error_msg}")
+        err_msg = f"登录失败：{auth.error_msg}"
+        # 推送必须在打卡结果已确定之后、且在 clockin_main 打卡锁之外执行
+        notify_clockin_result(cfg, None, clockin_type, "gui", on_log=log, login_error=err_msg)
+        return ClockinResult(False, err_msg)
     # 必须使用 auth.session（携带认证 cookie），而不是另建空 session
-    return clockin_fn(auth.session, clockin_type, cfg, on_log=log)
+    result = clockin_fn(auth.session, clockin_type, cfg, on_log=log)
+    notify_clockin_result(cfg, result, clockin_type, "gui", on_log=log)
+    return result
 
 
 def run_fetch_plans_job(

@@ -25,6 +25,7 @@ from core.paths import BASE_DIR, check_writable, ensure_dirs
 from core.config import load_config_ex, normalize_location, validate_config
 from core.auth import login
 from core.clockin import clockin_main
+from core.bark import notify_clockin_result
 from core.logging import log_message
 from core.redact import redact_secret
 
@@ -68,11 +69,20 @@ def main() -> int:
     try:
         return _main()
     except Exception as exc:  # noqa: BLE001 —— 静默模式最后的兜底
+        cfg: dict = {}
         try:
-            secret = str(load_config_ex()[0].get("password") or "")
+            cfg = load_config_ex()[0]
+            secret = str(cfg.get("password") or "")
         except Exception:  # noqa: BLE001
             secret = ""
         msg = redact_secret(f"程序异常退出：{type(exc).__name__}: {exc}", secret)
+        try:
+            notify_clockin_result(
+                cfg, None, str(cfg.get("clockin_type_default") or "0"), "silent",
+                exception_text=msg,
+            )
+        except Exception:  # noqa: BLE001 —— 推送异常绝不影响退出码与弹窗
+            pass
         try:
             log_message(msg, "ERROR")
         except Exception:  # noqa: BLE001
@@ -130,6 +140,11 @@ def _main() -> int:
     _safe_log(f"静默模式启动，type={'上班' if clockin_type == '0' else '下班'}")
     auth = login(config["username"], config["password"], config.get("schoolid", ""))
     if not auth.ok:
+        try:
+            notify_clockin_result(config, None, clockin_type, "silent", on_log=_safe_log,
+                                  login_error=f"登录失败：{auth.error_msg}")
+        except Exception:  # noqa: BLE001 —— 推送不影响 _fail 与退出码
+            pass
         return _fail(f"登录失败：{auth.error_msg}", secret, 3)
     session = auth.session  # login() 返回的 session 已携带认证 cookie
 
@@ -146,6 +161,11 @@ def _main() -> int:
 
     # 6. 执行打卡（内部含幂等检查，已打卡则安全跳过提交）
     result = clockin_main(session, clockin_type, config, on_log=_safe_log)
+    # clockin_main 已释放打卡锁，此处推送不会持有锁，也不会改变后续退出码与 _fail 逻辑
+    try:
+        notify_clockin_result(config, result, clockin_type, "silent", on_log=_safe_log)
+    except Exception:  # noqa: BLE001
+        pass
 
     if result.already_done:
         _safe_log(f"今日已打卡，无需重复提交：{result.message}")
